@@ -17,7 +17,7 @@ describe('SessionStore multi-turn persistence', () => {
   it('persists, resumes across runs, lists summaries, and deletes sessions', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'openharness-session-'))
     try {
-      const store = new SessionStore(join(dir, 's1.json'))
+      const store = new SessionStore(join(dir, 's1.jsonl'))
       const tools = new ToolRegistry()
       const policy = new RulePolicy({ defaultVerdict: 'allow' })
 

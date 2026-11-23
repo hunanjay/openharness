@@ -12,8 +12,8 @@ import { OpenAICompatibleProvider } from '../providers/openai.js'
 import { ReplayProvider } from '../providers/replay.js'
 import { RulePolicy, type PolicyVerdict } from '../safety/permissions.js'
 import { CredentialStore, type ProviderCredentialKey } from '../state/credentials.js'
-import { deleteSession, listSessions, rewindMessagesToUserTurn, sanitizeSessionId, SessionStore } from '../state/session.js'
-import { appendTrace, deleteTraces, listTraces } from '../state/traces.js'
+import { rewindMessagesToUserTurn, sanitizeSessionId } from '../state/session.js'
+import { SqliteSessionPersistence } from '../state/sqlite-session.js'
 import { ToolRegistry } from '../tools/base.js'
 import { readFileTool, writeFileTool } from '../tools/fs.js'
 
@@ -43,7 +43,8 @@ loadDotEnv(join(process.cwd(), '.env'))
 
 const credentialStore = new CredentialStore(join(process.cwd(), '.openharness', 'credentials.json'))
 const sessionsDir = join(process.cwd(), '.openharness', 'sessions')
-const tracesDir = join(process.cwd(), '.openharness', 'traces')
+const sessionDb = new SqliteSessionPersistence(join(process.cwd(), '.openharness', 'sessions.db'))
+sessionDb.importFromJsonDir(sessionsDir)
 
 interface PendingApproval {
   readonly resolve: (approved: boolean) => void
@@ -218,13 +219,13 @@ export function createHarnessServer() {
 
     if (req.method === 'GET' && url.pathname === '/api/traces') {
       res.writeHead(200, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({ traces: listTraces(tracesDir) }))
+      res.end(JSON.stringify({ traces: sessionDb.listTraces() }))
       return
     }
 
     if (req.method === 'GET' && url.pathname === '/api/sessions') {
       res.writeHead(200, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({ sessions: listSessions(sessionsDir) }))
+      res.end(JSON.stringify({ sessions: sessionDb.list() }))
       return
     }
 
@@ -233,7 +234,7 @@ export function createHarnessServer() {
       try {
         const sessionId = sanitizeSessionId(rawId)
         if (req.method === 'GET') {
-          const snap = new SessionStore(join(sessionsDir, `${sessionId}.json`)).load()
+          const snap = sessionDb.load(sessionId)
           if (!snap) {
             res.writeHead(404, { 'Content-Type': 'application/json' })
             res.end(JSON.stringify({ error: 'Session not found' }))
@@ -244,10 +245,9 @@ export function createHarnessServer() {
           return
         }
         if (req.method === 'DELETE') {
-          const deleted = deleteSession(sessionsDir, sessionId)
-          if (deleted) deleteTraces(tracesDir, sessionId)
+          const deleted = sessionDb.delete(sessionId)
           res.writeHead(200, { 'Content-Type': 'application/json' })
-          res.end(JSON.stringify({ deleted, sessions: listSessions(sessionsDir) }))
+          res.end(JSON.stringify({ deleted, sessions: sessionDb.list() }))
           return
         }
       } catch {
@@ -292,7 +292,7 @@ export function createHarnessServer() {
       activeRuns.set(payload.runId, controller)
 
       const sessionId = payload.sessionId ? sanitizeSessionId(payload.sessionId) : `s-${Date.now()}`
-      const sessionStore = new SessionStore(join(sessionsDir, `${sessionId}.json`))
+      const sessionStore = sessionDb.forSession(sessionId)
       if (payload.rewindToUserTurn !== undefined) {
         const existing = sessionStore.load()
         if (existing) {
@@ -304,7 +304,6 @@ export function createHarnessServer() {
       const events = new EventBus()
       const unsub = events.on((ev: HarnessEvent) => {
         const trace = { ...ev, sessionId, runId: payload.runId, provider: payload.provider, model: payload.model?.trim() || '' }
-        appendTrace(tracesDir, trace)
         sendSse(res, 'trace', trace)
       })
 
@@ -327,7 +326,7 @@ export function createHarnessServer() {
           policy,
           cwd: workspaceDir,
           events,
-          session: { id: sessionId, store: sessionStore },
+          session: { id: sessionId, store: sessionStore, runId: payload.runId, model: payload.model?.trim() || '' },
           signal: controller.signal,
           hooks: {
             preTool(call) {

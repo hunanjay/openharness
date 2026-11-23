@@ -1,26 +1,9 @@
 # OpenHarness Architecture
 
-## Core Principle: Model-Visible ⟺ Logged
+Each session has one append-only JSONL log under `.openharness/sessions/`. The log is the source for both the conversation and trace views. It records run events with model inputs and outputs, tool decisions and results, and compacted message state. Editing or retrying appends a checkpoint rather than deleting earlier trace events.
 
-No hidden in-memory conversation array is maintained as the source of truth. Every input, assistant output, tool call, tool result, and compaction summary is appended to the `SessionLog`, and each model request projects its history from the log via `deriveMessages()`.
+`SessionStore.load()` projects messages from the log. If a run stops after a tool call but before all results are recorded, the projection supplies an error result for each missing call so a resumed model request has a complete tool-call sequence. This does not mean the tool did not run: its side effects may have happened before interruption.
 
-## Turn & Step Lifecycle
+The core loop writes session events before notifying other listeners. The web server streams those events to the browser and reads the trace list from the same logs. Session deletion removes its log. Credentials remain separate.
 
-```text
-turn/start
-  claim next-turn / next-step input from Inbox
-  step/start
-    deriveMessages(sessionLog)
-    stream LLM response
-    assistant/message
-    if tool_calls > 0:
-      ToolExecutionPipeline (preExecute -> execute -> postExecute)
-      tool/result* (committed in model order; missing results recovered on abort/error)
-  step/end
-  repeat step if tools ran or next-step queue is non-empty
-turn/end (completed | max-tokens | aborted | error)
-```
-
-## Tool Concurrency & Safety
-
-Tools default to `exclusive` (fail-closed). Only tools explicitly returning `isConcurrencySafe(args) === true` run in the parallel pool; exclusive tools act as barriers, and all results/side-context commit in original model-call order.
+This is a local, single-process implementation. It does not yet serialize concurrent runs for the same session, recover partial log writes automatically, or provide transactional guarantees for external tool side effects. Context compaction currently preserves only a minimal summary.

@@ -8,7 +8,7 @@ export type HarnessEvent =
   | { readonly type: 'llm/response'; readonly turn: number; readonly stopReason: string; readonly input: { readonly system: string; readonly messages: readonly Message[] }; readonly output: Response; readonly timestamp: number }
   | { readonly type: 'tool/decision'; readonly turn: number; readonly tool: string; readonly verdict: 'allow' | 'ask' | 'deny'; readonly confirmed?: boolean; readonly timestamp: number }
   | { readonly type: 'tool/result'; readonly turn: number; readonly tool: string; readonly callId: string; readonly input: Record<string, unknown>; readonly output: string; readonly isError: boolean; readonly durationMs: number; readonly timestamp: number }
-  | { readonly type: 'context/compact'; readonly turn: number; readonly beforeCount: number; readonly afterCount: number; readonly timestamp: number }
+  | { readonly type: 'context/compact'; readonly turn: number; readonly beforeCount: number; readonly afterCount: number; readonly messages: readonly Message[]; readonly timestamp: number }
   | { readonly type: 'run/end'; readonly reason: 'completed' | 'max_turns' | 'stopped'; readonly turns: number; readonly timestamp: number }
 
 export type EventListener = (event: HarnessEvent) => void
@@ -30,8 +30,13 @@ export class EventBus {
     }
   }
 
-  on(listener: EventListener): () => void {
-    this.listeners.add(listener)
+  on(listener: EventListener, first = false): () => void {
+    if (first) {
+      const existing = [...this.listeners]
+      this.listeners.clear()
+      this.listeners.add(listener)
+      for (const current of existing) this.listeners.add(current)
+    } else this.listeners.add(listener)
     return () => {
       this.listeners.delete(listener)
     }

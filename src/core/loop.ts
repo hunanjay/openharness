@@ -4,7 +4,7 @@ import type { HarnessHooks } from '../extensions/hooks.js'
 import { runProvider, type LLMProvider } from '../providers/base.js'
 import type { Policy } from '../safety/permissions.js'
 import { PathSandbox } from '../safety/sandbox.js'
-import type { SessionStore } from '../state/session.js'
+import type { SessionStoreHandle } from '../state/session.js'
 import type { ToolRegistry, ToolResult } from '../tools/base.js'
 import { headlessUI, type HarnessUI } from '../ui/cli.js'
 import { EventBus } from './events.js'
@@ -30,7 +30,7 @@ export interface RunOptions {
   readonly hooks?: HarnessHooks
   readonly ui?: HarnessUI
   readonly events?: EventBus
-  readonly session?: { readonly id: string; readonly store: SessionStore }
+  readonly session?: { readonly id: string; readonly store: SessionStoreHandle; readonly runId?: string; readonly model?: string }
   readonly signal?: AbortSignal
   readonly spillDir?: string
 }
@@ -61,6 +61,11 @@ export async function run(options: RunOptions): Promise<RunResult> {
     ? [...resumed.messages, userText(options.task)]
     : [userText(options.task)]
 
+  const runId = options.session?.runId ?? `run-${Date.now()}`
+  const unsubscribeSession = options.session ? events.on(event => options.session!.store.appendEvent?.({
+    ...event, sessionId: options.session!.id, runId, provider: options.provider.name, model: options.session!.model ?? '',
+  }), true) : undefined
+  try {
   events.emit({ type: 'run/start', task: options.task, timestamp: Date.now() })
 
   let lastResponse: Response = { content: [], stopReason: 'end_turn' }
@@ -98,7 +103,6 @@ export async function run(options: RunOptions): Promise<RunResult> {
     if (calls.length === 0) {
       const shouldContinue = await options.hooks?.onStop?.(resp)
       if (!shouldContinue) {
-        options.session?.store.save(options.session.id, messages)
         events.emit({ type: 'run/end', reason: 'completed', turns, timestamp: Date.now() })
         return { response: resp, messages, turns, reason: 'completed' }
       }
@@ -156,15 +160,16 @@ export async function run(options: RunOptions): Promise<RunResult> {
         turn,
         beforeCount,
         afterCount: messages.length,
+        messages: [...messages],
         timestamp: Date.now(),
       })
     }
 
-    options.session?.store.save(options.session.id, messages)
   }
 
   events.emit({ type: 'run/end', reason: 'max_turns', turns, timestamp: Date.now() })
   return { response: lastResponse, messages, turns, reason: 'max_turns' }
+  } finally { unsubscribeSession?.() }
 }
 
 async function executeWithHooks(

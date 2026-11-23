@@ -1,19 +1,33 @@
-import { mkdtempSync, rmSync, appendFileSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
-import { appendTrace, deleteTraces, listTraces } from '../src/state/traces.js'
+import { SessionStore } from '../src/state/session.js'
+import { listTraces } from '../src/state/traces.js'
 
-it('persists and removes session traces while tolerating an incomplete line', () => {
+it('reads traces and conversation from the same session log', () => {
   const dir = mkdtempSync(join(tmpdir(), 'openharness-traces-'))
   try {
-    const trace = { type: 'run/start' as const, timestamp: 1, task: 'hello', sessionId: 's1', runId: 'r1', provider: 'replay', model: '' }
-    appendTrace(dir, trace)
-    appendFileSync(join(dir, 's1.jsonl'), '{broken\n')
-    expect(listTraces(dir)).toEqual([trace])
-    deleteTraces(dir, 's1')
-    expect(listTraces(dir)).toEqual([])
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
-  }
+    const store = new SessionStore(join(dir, 's1.jsonl'))
+    const meta = { sessionId: 's1', runId: 'r1', provider: 'replay', model: '' }
+    store.appendEvent({ ...meta, type: 'run/start', timestamp: 1, task: 'hello' })
+    store.appendEvent({ ...meta, type: 'llm/response', timestamp: 2, turn: 1, stopReason: 'end_turn', input: { system: '', messages: [] }, output: { stopReason: 'end_turn', content: [{ type: 'text', text: 'hi' }] } })
+    expect(store.load()?.messages).toHaveLength(2)
+    expect(listTraces(dir).map(e => e.type)).toEqual(['run/start', 'llm/response'])
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+it('recovers an interrupted tool call and records rewinds without erasing traces', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'openharness-traces-'))
+  try {
+    const store = new SessionStore(join(dir, 's1.jsonl'))
+    const meta = { sessionId: 's1', runId: 'r1', provider: 'replay', model: '' }
+    store.appendEvent({ ...meta, type: 'run/start', timestamp: 1, task: 'hello' })
+    store.appendEvent({ ...meta, type: 'llm/response', timestamp: 2, turn: 1, stopReason: 'tool_use', input: { system: '', messages: [] }, output: { stopReason: 'tool_use', content: [{ type: 'tool_use', id: 'c1', name: 'tool', input: {} }] } })
+    const recovered = store.load()!
+    expect(recovered.messages[2]?.content[0]).toMatchObject({ type: 'tool_result', toolUseId: 'c1', isError: true })
+    store.save('s1', [])
+    expect(store.load()?.messages).toEqual([])
+    expect(listTraces(dir)).toHaveLength(2)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
 })
