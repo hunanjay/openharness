@@ -69,12 +69,15 @@ describe('OpenHarness thin loop', () => {
       expect(events.history.map(e => e.type)).toEqual([
         'run/start',
         'turn/start',
+        'llm/start',
         'llm/response',
         'tool/decision',
+        'tool/start',
         'tool/result',
         'tool/decision',
         'tool/result',
         'turn/start',
+        'llm/start',
         'llm/response',
         'run/end',
       ])
@@ -117,4 +120,34 @@ describe('OpenHarness thin loop', () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+})
+
+it('runs generic tools without creating a local workspace', async () => {
+  const provider = new ReplayProvider([
+    { stopReason: 'tool_use', content: [{ type: 'tool_use', id: '1', name: 'ping', input: {} }] },
+    { stopReason: 'end_turn', content: [{ type: 'text', text: 'done' }] },
+  ])
+  const tools = new ToolRegistry().register({ name: 'ping', description: '', inputSchema: {}, run: () => ({ content: 'pong' }) })
+  const result = await run({ task: 'ping', provider, tools, policy: new RulePolicy({ defaultVerdict: 'allow' }), cwd: '/nonexistent/openharness-workspace' })
+  expect(result.reason).toBe('completed')
+  expect(provider.calls[1]?.messages[2]?.content[0]).toMatchObject({ type: 'tool_result', content: 'pong' })
+})
+
+it('records model and tool timings separately from approval', async () => {
+  const events = new EventBus()
+  const provider = new ReplayProvider([
+    { stopReason: 'tool_use', content: [{ type: 'tool_use', id: '1', name: 'slow', input: {} }] },
+    { stopReason: 'end_turn', content: [{ type: 'text', text: 'done' }] },
+  ])
+  const tools = new ToolRegistry().register({ name: 'slow', description: '', inputSchema: {}, async run() { await new Promise(resolve => setTimeout(resolve, 15)); return { content: 'ok' } } })
+  await run({ task: 'test', provider, tools, policy: new RulePolicy(), events, ui: { confirm: async () => { await new Promise(resolve => setTimeout(resolve, 10)); return true } } })
+  const decision = events.history.find(event => event.type === 'tool/decision')!
+  const start = events.history.find(event => event.type === 'tool/start')!
+  const tool = events.history.find(event => event.type === 'tool/result')
+  const llm = events.history.find(event => event.type === 'llm/response')
+  const end = events.history.find(event => event.type === 'run/end')
+  expect(start.timestamp).toBeGreaterThanOrEqual(decision.timestamp)
+  expect(tool?.type === 'tool/result' && tool.durationMs).toBeGreaterThanOrEqual(10)
+  expect(llm?.type === 'llm/response' && llm.durationMs).toEqual(expect.any(Number))
+  expect(end?.type === 'run/end' && end.durationMs).toBeGreaterThanOrEqual(20)
 })

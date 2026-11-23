@@ -56,7 +56,7 @@ export class SqliteSessionPersistence implements SessionPersistence {
   save(sessionId: string, messages: readonly Message[], title?: string): void {
     const safeId = sanitizeSessionId(sessionId)
     const now = Date.now()
-    const existing = this.load(safeId)
+    const existing = this.loadRaw(safeId)
     const resolvedTitle = title ?? existing?.title ?? deriveSessionTitle(messages)
 
     this.db
@@ -72,7 +72,7 @@ export class SqliteSessionPersistence implements SessionPersistence {
       .run(safeId, resolvedTitle, JSON.stringify(messages), messages.length, now, now)
   }
 
-  load(sessionId: string): SessionSnapshot | undefined {
+  private loadRaw(sessionId: string): SessionSnapshot | undefined {
     const safeId = sanitizeSessionId(sessionId)
     const row = this.db
       .prepare('SELECT session_id, title, messages_json, updated_at FROM sessions WHERE session_id = ?')
@@ -84,6 +84,12 @@ export class SqliteSessionPersistence implements SessionPersistence {
       messages: JSON.parse(row.messages_json) as Message[],
       updatedAt: row.updated_at,
     }
+  }
+
+  load(sessionId: string): SessionSnapshot | undefined {
+    const snapshot = this.loadRaw(sessionId)
+    if (!snapshot) return undefined
+    return { ...snapshot, messages: closePendingTools(snapshot.messages) }
   }
 
   list(): SessionSummary[] {
@@ -100,21 +106,31 @@ export class SqliteSessionPersistence implements SessionPersistence {
 
   delete(sessionId: string): boolean {
     const safeId = sanitizeSessionId(sessionId)
-    this.db.prepare('DELETE FROM session_events WHERE session_id = ?').run(safeId)
-    const info = this.db.prepare('DELETE FROM sessions WHERE session_id = ?').run(safeId)
-    return Number(info.changes) > 0
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      this.db.prepare('DELETE FROM session_events WHERE session_id = ?').run(safeId)
+      const info = this.db.prepare('DELETE FROM sessions WHERE session_id = ?').run(safeId)
+      this.db.exec('COMMIT')
+      return Number(info.changes) > 0
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
   }
 
   appendEvent(event: SessionEvent): void {
     const safeId = sanitizeSessionId(event.sessionId)
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
     this.db
       .prepare('INSERT INTO session_events (session_id, event_json, timestamp) VALUES (?, ?, ?)')
       .run(safeId, JSON.stringify(event), event.timestamp)
 
-    const current = this.load(safeId)
+    const current = this.loadRaw(safeId)
     const messages: Message[] = current ? [...current.messages] : []
 
     if (event.type === 'run/start') {
+      messages.splice(0, messages.length, ...closePendingTools(messages))
       messages.push(userText(event.task))
       this.save(safeId, messages, current?.title)
     } else if (event.type === 'llm/response') {
@@ -131,6 +147,11 @@ export class SqliteSessionPersistence implements SessionPersistence {
       this.save(safeId, messages, current?.title)
     } else if (event.type === 'context/compact') {
       this.save(safeId, [...event.messages], current?.title)
+    }
+    this.db.exec('COMMIT')
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
     }
   }
 
@@ -165,7 +186,7 @@ export class SqliteSessionPersistence implements SessionPersistence {
           if (!snap?.sessionId || this.load(snap.sessionId)) continue
           this.save(snap.sessionId, snap.messages, snap.title)
           for (const ev of store.events()) {
-            this.appendEvent(ev)
+            this.db.prepare('INSERT INTO session_events (session_id, event_json, timestamp) VALUES (?, ?, ?)').run(ev.sessionId, JSON.stringify(ev), ev.timestamp)
           }
           imported++
         } else {
@@ -185,4 +206,20 @@ export class SqliteSessionPersistence implements SessionPersistence {
   close(): void {
     this.db.close()
   }
+}
+
+/** Close unmatched calls in a recovered snapshot without assuming whether their side effects ran. */
+function closePendingTools(messages: readonly Message[]): Message[] {
+  const result = [...messages]
+  const last = result[result.length - 1]
+  const assistant = last?.role === 'assistant' ? last : last?.role === 'user' && last.content.every(block => block.type === 'tool_result') ? result[result.length - 2] : undefined
+  if (assistant?.role !== 'assistant') return result
+  const calls = assistant.content.filter(block => block.type === 'tool_use')
+  if (!calls.length) return result
+  const existing = last?.role === 'user' ? last.content.filter((block): block is ToolResultBlock => block.type === 'tool_result') : []
+  const byId = new Map(existing.map(block => [block.toolUseId, block]))
+  const complete = calls.map(call => byId.get(call.id) ?? toolResultBlock(call.id, 'Tool result unavailable: run interrupted; execution may have occurred', true))
+  if (last?.role === 'user') result[result.length - 1] = { role: 'user', content: complete }
+  else result.push({ role: 'user', content: complete })
+  return result
 }

@@ -57,3 +57,16 @@ system: {
 ```
 
 Sections are sorted by order and then name and evaluated before each model request. `cwd`, `provider`, `model`, and explicitly supplied variables are available for interpolation; unknown variables and duplicate section names cause an error. Set `interpolate: false` for literal section text. Memory files are explicitly selected, read as literal text, and must come from trusted configuration; they are not automatically discovered or sandboxed. The actual assembled prompt is included in each recorded LLM response event.
+
+## File tools
+
+Bind file tools to a workspace when registering them. The local workspace applies the path sandbox; custom workspaces can implement `readFile` and `writeFile` for another environment.
+
+```ts
+const workspace = createLocalWorkspace('/path/to/workspace')
+const tools = new ToolRegistry()
+  .register(createReadFileTool(workspace))
+  .register(createWriteFileTool(workspace))
+```
+
+For compatibility, `readFileTool` and `writeFileTool` still use the run's `cwd` (or the process directory). New code should bind a workspace explicitly. General-purpose tools only need the cancellation signal in their context.

@@ -59,3 +59,43 @@ describe('SqliteSessionPersistence', () => {
     }
   })
 })
+
+it('records interruption and restores completed and missing tool results in call order', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'openharness-recovery-'))
+  const path = join(dir, 'sessions.db')
+  let db = new SqliteSessionPersistence(path)
+  try {
+    const controller = new AbortController()
+    const tools = new ToolRegistry().register({
+      name: 'first', description: 'first tool', inputSchema: {},
+      run() { controller.abort(new Error('stopped')); return { content: 'finished' } },
+    })
+    const provider = new ReplayProvider([{ stopReason: 'tool_use', content: [
+      { type: 'tool_use', id: 'a', name: 'first', input: {} },
+      { type: 'tool_use', id: 'b', name: 'second', input: {} },
+    ] }])
+    await expect(run({ task: 'do work', provider, tools, policy: new RulePolicy({ defaultVerdict: 'allow' }), signal: controller.signal, session: { id: 's1', store: db.forSession('s1'), runId: 'r1' } })).rejects.toThrow('stopped')
+    expect(db.listTraces().at(-1)).toMatchObject({ type: 'run/end', reason: 'stopped' })
+    db.close()
+    db = new SqliteSessionPersistence(path)
+    const restored = db.load('s1')!
+    expect(restored.messages[2]?.content).toEqual([
+      { type: 'tool_result', toolUseId: 'a', content: 'finished' },
+      { type: 'tool_result', toolUseId: 'b', content: expect.stringContaining('execution may have occurred'), isError: true },
+    ])
+    const resumed = new ReplayProvider([{ stopReason: 'end_turn', content: [{ type: 'text', text: 'done' }] }])
+    await run({ task: 'continue', provider: resumed, tools: new ToolRegistry(), policy: new RulePolicy(), session: { id: 's1', store: db.forSession('s1'), runId: 'r2' } })
+    expect(resumed.calls[0]?.messages[2]?.content).toEqual(restored.messages[2]?.content)
+    expect(db.load('s1')?.messages[2]?.content).toEqual(restored.messages[2]?.content)
+  } finally { db.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+it('records a failed model call without losing the user request', async () => {
+  const db = new SqliteSessionPersistence(':memory:')
+  try {
+    await expect(run({ task: 'question', provider: new ReplayProvider([]), tools: new ToolRegistry(), policy: new RulePolicy(), session: { id: 's1', store: db.forSession('s1') } })).rejects.toThrow('no scripted response')
+    expect(db.load('s1')?.messages).toMatchObject([{ role: 'user', content: [{ text: 'question' }] }])
+    expect(db.listTraces()).toEqual(expect.arrayContaining([expect.objectContaining({ type: 'llm/start' }), expect.objectContaining({ type: 'llm/error', durationMs: expect.any(Number) })]))
+    expect(db.listTraces().at(-1)).toMatchObject({ type: 'run/end', reason: 'failed', durationMs: expect.any(Number) })
+  } finally { db.close() }
+})

@@ -3,7 +3,6 @@ import { maybeCompact, type CompactionOptions } from '../context/compaction.js'
 import type { HarnessHooks } from '../extensions/hooks.js'
 import { runProvider, type LLMProvider } from '../providers/base.js'
 import type { Policy } from '../safety/permissions.js'
-import { PathSandbox } from '../safety/sandbox.js'
 import type { SessionStoreHandle } from '../state/session.js'
 import type { ToolRegistry, ToolResult } from '../tools/base.js'
 import { headlessUI, type HarnessUI } from '../ui/cli.js'
@@ -51,7 +50,6 @@ export async function run(options: RunOptions): Promise<RunResult> {
   const maxTurns = options.maxTurns ?? 50
   const ui = options.ui ?? headlessUI
   const events = options.events ?? new EventBus()
-  const sandbox = new PathSandbox(cwd)
   const controller = new AbortController()
   const signal = options.signal ?? controller.signal
   const toolSchemas = options.tools.schemas()
@@ -65,11 +63,13 @@ export async function run(options: RunOptions): Promise<RunResult> {
   const unsubscribeSession = options.session ? events.on(event => options.session!.store.appendEvent?.({
     ...event, sessionId: options.session!.id, runId, provider: options.provider.name, model: options.session!.model ?? '',
   }), true) : undefined
-  try {
-  events.emit({ type: 'run/start', task: options.task, timestamp: Date.now() })
-
   let lastResponse: Response = { content: [], stopReason: 'end_turn' }
   let turns = 0
+  let started = false
+  const runStartedAt = performance.now()
+  try {
+  events.emit({ type: 'run/start', task: options.task, timestamp: Date.now() })
+  started = true
 
   for (let turn = 1; turn <= maxTurns; turn++) {
     signal.throwIfAborted()
@@ -83,19 +83,24 @@ export async function run(options: RunOptions): Promise<RunResult> {
       events.emit({ type: 'context/compact', turn, beforeCount, afterCount: compacted.length, messages: compacted, timestamp: Date.now() })
       messages = compacted
     }
-    const { response: resp, streamed } = await runProvider(
-      options.provider,
-      system,
-      messages,
-      toolSchemas,
-      delta => {
-        if (delta.type === 'text_delta') ui.onTextDelta?.(delta.text)
-        else ui.onThinkingDelta?.(delta.text)
-      },
-      signal,
-    )
+    const llmStartedAt = performance.now()
+    events.emit({ type: 'llm/start', turn, timestamp: Date.now() })
+    let response: Awaited<ReturnType<typeof runProvider>>
+    try {
+      response = await runProvider(
+        options.provider, system, messages, toolSchemas,
+        delta => {
+          if (delta.type === 'text_delta') ui.onTextDelta?.(delta.text)
+          else ui.onThinkingDelta?.(delta.text)
+        }, signal,
+      )
+    } catch (error) {
+      events.emit({ type: 'llm/error', turn, durationMs: performance.now() - llmStartedAt, error: error instanceof Error ? error.message : String(error), timestamp: Date.now() })
+      throw error
+    }
+    const { response: resp, streamed } = response
     lastResponse = resp
-    events.emit({ type: 'llm/response', turn, stopReason: resp.stopReason, input: { system, messages: [...messages] }, output: resp, timestamp: Date.now() })
+    events.emit({ type: 'llm/response', turn, stopReason: resp.stopReason, durationMs: performance.now() - llmStartedAt, input: { system, messages: [...messages] }, output: resp, timestamp: Date.now() })
 
     messages.push(assistantMessage(resp.content))
 
@@ -109,7 +114,7 @@ export async function run(options: RunOptions): Promise<RunResult> {
     if (calls.length === 0) {
       const shouldContinue = await options.hooks?.onStop?.(resp)
       if (!shouldContinue) {
-        events.emit({ type: 'run/end', reason: 'completed', turns, timestamp: Date.now() })
+        events.emit({ type: 'run/end', reason: 'completed', turns, durationMs: performance.now() - runStartedAt, timestamp: Date.now() })
         return { response: resp, messages, turns, reason: 'completed' }
       }
       continue
@@ -120,38 +125,28 @@ export async function run(options: RunOptions): Promise<RunResult> {
       signal.throwIfAborted()
       const verdict = await options.policy.check(call.name, call.input)
       let confirmed: boolean | undefined
-      let result: ToolResult
+      if (verdict === 'ask') confirmed = await ui.confirm(call)
+      events.emit({ type: 'tool/decision', turn, tool: call.name, verdict, ...(confirmed !== undefined ? { confirmed } : {}), timestamp: Date.now() })
 
+      let result: ToolResult
+      let durationMs = 0
       if (verdict === 'deny') {
         result = { content: `denied by policy: ${call.name}`, isError: true }
-      } else if (verdict === 'ask') {
-        confirmed = await ui.confirm(call)
-        result = confirmed
-          ? await executeWithHooks(call, options, { cwd, sandbox, signal, ...(options.spillDir ? { spillDir: options.spillDir } : {}) })
-          : { content: `rejected by user: ${call.name}`, isError: true }
+      } else if (verdict === 'ask' && !confirmed) {
+        result = { content: `rejected by user: ${call.name}`, isError: true }
       } else {
-        result = await executeWithHooks(call, options, { cwd, sandbox, signal, ...(options.spillDir ? { spillDir: options.spillDir } : {}) })
+        signal.throwIfAborted()
+        const toolStartedAt = performance.now()
+        events.emit({ type: 'tool/start', turn, tool: call.name, callId: call.id, timestamp: Date.now() })
+        try {
+          result = await executeWithHooks(call, options, { signal, ...(options.cwd !== undefined ? { cwd: options.cwd } : {}) })
+          durationMs = performance.now() - toolStartedAt
+        } catch (error) {
+          events.emit({ type: 'tool/error', turn, tool: call.name, callId: call.id, durationMs: performance.now() - toolStartedAt, error: error instanceof Error ? error.message : String(error), timestamp: Date.now() })
+          throw error
+        }
       }
-
-      events.emit({
-        type: 'tool/decision',
-        turn,
-        tool: call.name,
-        verdict,
-        ...(confirmed !== undefined ? { confirmed } : {}),
-        timestamp: Date.now(),
-      })
-      events.emit({
-        type: 'tool/result',
-        turn,
-        tool: call.name,
-        callId: call.id,
-        input: call.input,
-        output: result.content,
-        isError: Boolean(result.isError),
-        durationMs: 0,
-        timestamp: Date.now(),
-      })
+      events.emit({ type: 'tool/result', turn, tool: call.name, callId: call.id, input: call.input, output: result.content, isError: Boolean(result.isError), durationMs, timestamp: Date.now() })
 
       results.push(toolResultBlock(call.id, result.content, Boolean(result.isError)))
     }
@@ -161,18 +156,23 @@ export async function run(options: RunOptions): Promise<RunResult> {
 
   }
 
-  events.emit({ type: 'run/end', reason: 'max_turns', turns, timestamp: Date.now() })
+  events.emit({ type: 'run/end', reason: 'max_turns', turns, durationMs: performance.now() - runStartedAt, timestamp: Date.now() })
   return { response: lastResponse, messages, turns, reason: 'max_turns' }
+  } catch (error) {
+    if (started) {
+      events.emit({ type: 'run/end', reason: signal.aborted ? 'stopped' : 'failed', turns, durationMs: performance.now() - runStartedAt, error: error instanceof Error ? error.message : String(error), timestamp: Date.now() })
+    }
+    throw error
   } finally { unsubscribeSession?.() }
 }
 
 async function executeWithHooks(
   call: ToolUseBlock,
   options: RunOptions,
-  ctx: { cwd: string; sandbox: PathSandbox; signal: AbortSignal; spillDir?: string },
+  ctx: { signal: AbortSignal; cwd?: string },
 ): Promise<ToolResult> {
   await options.hooks?.preTool?.(call)
-  const raw = await options.tools.run(call.name, call.input, ctx)
+  const raw = await options.tools.run(call.name, call.input, ctx, options.spillDir)
   const modified = await options.hooks?.postTool?.(call, raw)
   return modified ?? raw
 }

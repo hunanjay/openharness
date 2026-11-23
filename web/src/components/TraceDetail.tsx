@@ -128,7 +128,7 @@ export function TraceDetail({ events, onBack }: { events: TraceEvent[]; onBack: 
           </div>
         </div>
         <div className="min-w-0">
-          <div className="flex items-center justify-between gap-3 border-b px-4 py-4"><div className="min-w-0 truncate text-sm font-medium">{selection.event ? selection.event.type : `${focused?.provider || 'Run'} · ${selection.runId}`}</div><span className="shrink-0 text-xs text-muted-foreground">{selection.event ? 'Event' : status}</span></div>
+          <div className="flex items-center justify-between gap-3 border-b px-4 py-4"><div className="min-w-0 truncate text-sm font-medium">{selection.event ? selection.event.type : `${focused?.provider || 'Run'} · ${selection.runId}`}</div><span className="shrink-0 text-xs text-muted-foreground">{selection.event ? (typeof selection.event.durationMs === 'number' ? `${selection.event.durationMs.toFixed(0)} ms` : 'Event') : status}</span></div>
           <div className="flex gap-5 border-b px-4" role="tablist" aria-label="Trace detail">
             {(['info', 'metadata'] as const).map(value => <button key={value} role="tab" aria-selected={tab === value} onClick={() => setTab(value)} className={cn('border-b-2 py-3 text-[11px] font-medium uppercase tracking-wider', tab === value ? 'border-foreground' : 'border-transparent text-muted-foreground')}>{value}</button>)}
           </div>

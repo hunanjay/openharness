@@ -15,7 +15,7 @@ import { CredentialStore, type ProviderCredentialKey } from '../state/credential
 import { rewindMessagesToUserTurn, sanitizeSessionId } from '../state/session.js'
 import { SqliteSessionPersistence } from '../state/sqlite-session.js'
 import { ToolRegistry } from '../tools/base.js'
-import { readFileTool, writeFileTool } from '../tools/fs.js'
+import { createLocalWorkspace, createReadFileTool, createWriteFileTool } from '../tools/fs.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const workspaceDir = mkdtempSync(join(tmpdir(), 'openharness-web-'))
@@ -314,7 +314,8 @@ export function createHarnessServer() {
         if (verdict === 'deny') deny.push(tool)
       }
 
-      const tools = new ToolRegistry().register(readFileTool).register(writeFileTool)
+      const workspace = createLocalWorkspace(workspaceDir)
+      const tools = new ToolRegistry().register(createReadFileTool(workspace)).register(createWriteFileTool(workspace))
       const policy = new RulePolicy({ allow, deny, defaultVerdict: 'ask' })
 
       try {

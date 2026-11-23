@@ -5,11 +5,15 @@ import type { Message, Response } from './messages.js'
 export type HarnessEvent =
   | { readonly type: 'run/start'; readonly task: string; readonly timestamp: number }
   | { readonly type: 'turn/start'; readonly turn: number; readonly timestamp: number }
-  | { readonly type: 'llm/response'; readonly turn: number; readonly stopReason: string; readonly input: { readonly system: string; readonly messages: readonly Message[] }; readonly output: Response; readonly timestamp: number }
+  | { readonly type: 'llm/start'; readonly turn: number; readonly timestamp: number }
+  | { readonly type: 'llm/error'; readonly turn: number; readonly durationMs: number; readonly error: string; readonly timestamp: number }
+  | { readonly type: 'llm/response'; readonly turn: number; readonly stopReason: string; readonly durationMs?: number; readonly input: { readonly system: string; readonly messages: readonly Message[] }; readonly output: Response; readonly timestamp: number }
   | { readonly type: 'tool/decision'; readonly turn: number; readonly tool: string; readonly verdict: 'allow' | 'ask' | 'deny'; readonly confirmed?: boolean; readonly timestamp: number }
+  | { readonly type: 'tool/start'; readonly turn: number; readonly tool: string; readonly callId: string; readonly timestamp: number }
+  | { readonly type: 'tool/error'; readonly turn: number; readonly tool: string; readonly callId: string; readonly durationMs: number; readonly error: string; readonly timestamp: number }
   | { readonly type: 'tool/result'; readonly turn: number; readonly tool: string; readonly callId: string; readonly input: Record<string, unknown>; readonly output: string; readonly isError: boolean; readonly durationMs: number; readonly timestamp: number }
   | { readonly type: 'context/compact'; readonly turn: number; readonly beforeCount: number; readonly afterCount: number; readonly messages: readonly Message[]; readonly timestamp: number }
-  | { readonly type: 'run/end'; readonly reason: 'completed' | 'max_turns' | 'stopped'; readonly turns: number; readonly timestamp: number }
+  | { readonly type: 'run/end'; readonly reason: 'completed' | 'max_turns' | 'stopped' | 'failed'; readonly turns: number; readonly durationMs?: number; readonly error?: string; readonly timestamp: number }
 
 export type EventListener = (event: HarnessEvent) => void
 

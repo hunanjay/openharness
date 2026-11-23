@@ -1,13 +1,12 @@
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { Ajv, type ValidateFunction } from 'ajv'
 import type { ToolSchema } from '../providers/base.js'
-import type { PathSandbox } from '../safety/sandbox.js'
 
 export interface ToolContext {
-  readonly cwd: string
-  readonly sandbox: PathSandbox
   readonly signal: AbortSignal
-  readonly spillDir?: string
+  /** @deprecated Bind file tools to a workspace instead. */
+  readonly cwd?: string
 }
 
 export interface ToolResult {
@@ -32,6 +31,8 @@ export interface ToolRegistryOptions {
  */
 export class ToolRegistry {
   private readonly tools = new Map<string, Tool>()
+  private readonly validators = new Map<string, ValidateFunction>()
+  private readonly ajv = new Ajv({ strict: true, allErrors: true })
   private readonly timeoutMs: number
   private readonly maxOutputChars: number
 
@@ -41,7 +42,9 @@ export class ToolRegistry {
   }
 
   register(tool: Tool): this {
+    const validator = this.ajv.compile(tool.inputSchema)
     this.tools.set(tool.name, tool)
+    this.validators.set(tool.name, validator)
     return this
   }
 
@@ -53,21 +56,31 @@ export class ToolRegistry {
     }))
   }
 
-  async run(name: string, args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> {
+  async run(name: string, args: Record<string, unknown>, ctx: ToolContext, spillDir?: string): Promise<ToolResult> {
     const tool = this.tools.get(name)
     if (!tool) {
       return { content: `Tool not found: ${name}`, isError: true }
     }
 
+    const validate = this.validators.get(name)!
+    if (!validate(args)) {
+      return { content: `Invalid arguments for tool "${name}": ${this.ajv.errorsText(validate.errors)}`, isError: true }
+    }
+    if (ctx.signal.aborted) return { content: `Tool "${name}" cancelled before execution`, isError: true }
     const controller = new AbortController()
     const onParentAbort = () => controller.abort(ctx.signal.reason)
     ctx.signal.addEventListener('abort', onParentAbort, { once: true })
-    const timer = setTimeout(() => controller.abort(new Error(`Tool "${name}" timed out after ${this.timeoutMs}ms`)), this.timeoutMs)
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      controller.abort(new Error(`Tool "${name}" timed out after ${this.timeoutMs}ms`))
+    }, this.timeoutMs)
 
     try {
       const scopedCtx: ToolContext = { ...ctx, signal: controller.signal }
       const raw = await Promise.resolve(tool.run(args, scopedCtx))
-      return this.truncateOutput(name, raw, ctx.spillDir)
+      const result = timedOut ? { content: `${raw.content}\n[Tool exceeded its timeout and may have completed side effects]`, isError: true } : raw
+      return this.truncateOutput(name, result, spillDir)
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error)
       return { content: `Tool "${name}" failed: ${message}`, isError: true }
