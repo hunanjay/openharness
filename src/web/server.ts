@@ -13,7 +13,7 @@ import { OpenAICompatibleProvider } from '../providers/openai.js'
 import { ReplayProvider } from '../providers/replay.js'
 import { RulePolicy, type PolicyVerdict } from '../safety/permissions.js'
 import { CredentialStore, type ProviderCredentialKey } from '../state/credentials.js'
-import { rewindMessagesToUserTurn, sanitizeSessionId } from '../state/session.js'
+import { rewindMessagesToUserTurn, sanitizeSessionId, type SessionPersistence } from '../state/session.js'
 import { SqliteSessionPersistence } from '../state/sqlite-session.js'
 import { ToolRegistry } from '../tools/base.js'
 import { createLocalWorkspace, createReadFileTool, createWriteFileTool } from '../tools/fs.js'
@@ -44,8 +44,14 @@ loadDotEnv(join(process.cwd(), '.env'))
 
 const credentialStore = new CredentialStore(join(process.cwd(), '.openharness', 'credentials.json'))
 const sessionsDir = join(process.cwd(), '.openharness', 'sessions')
-const sessionDb = new SqliteSessionPersistence(join(process.cwd(), '.openharness', 'sessions.db'))
-sessionDb.importFromJsonDir(sessionsDir)
+let defaultSessionDb: SqliteSessionPersistence | undefined
+function getDefaultSessionDb(): SqliteSessionPersistence {
+  if (!defaultSessionDb) {
+    defaultSessionDb = new SqliteSessionPersistence(join(process.cwd(), '.openharness', 'sessions.db'))
+    defaultSessionDb.importFromJsonDir(sessionsDir)
+  }
+  return defaultSessionDb
+}
 
 interface PendingApproval {
   readonly resolve: (approved: boolean) => void
@@ -184,7 +190,7 @@ function loadAsset(urlPath: string): { content: Buffer; contentType: string } | 
   return undefined
 }
 
-export function createHarnessServer() {
+export function createHarnessServer(sessionDb: SessionPersistence = getDefaultSessionDb()) {
   return createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
     const host = req.headers.host

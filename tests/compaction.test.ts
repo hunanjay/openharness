@@ -91,7 +91,7 @@ it('includes the system prompt and tool schemas in the configured request budget
 
 it('reports budget pressure when the retained tail cannot fit', async () => {
   const messages = [long('earlier'), long('recent')]
-  await expect(maybeCompact(messages, new ReplayProvider([]), '', { maxInputTokens: 1, keepRecent: 1 })).rejects.toThrow('exceeds the configured input budget')
+  await expect(maybeCompact(messages, new ReplayProvider([]), '', { maxInputTokens: 1, keepRecent: 2 })).rejects.toThrow('exceeds the configured input budget')
 })
 
 it('uses provider-specific token counts for budget pressure and rejects invalid counts', async () => {
@@ -130,4 +130,28 @@ it('does not treat an estimate as proof that a failed compaction can safely cont
     expect(store.load()?.messages).toHaveLength(3)
     expect(provider.calls).toHaveLength(1)
   } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+
+it('uses DSH-style context pressure and output reservation for official DeepSeek models', async () => {
+  const { compactionInputBudget } = await import('../src/context/compaction.js')
+  const { DeepSeekProvider } = await import('../src/providers/deepseek.js')
+  const { OpenAICompatibleProvider } = await import('../src/providers/openai.js')
+  const native = new DeepSeekProvider({ apiKey: 'test', model: 'deepseek-flash' })
+  const compat = new OpenAICompatibleProvider({ vendor: 'deepseek', apiKey: 'test', model: 'deepseek-v4-pro' })
+  expect(compactionInputBudget(native)).toBe(Math.floor(1_048_576 * 0.8))
+  expect(compactionInputBudget(compat)).toBe(1_048_576 - 256_000 - 65_536)
+  expect(compactionInputBudget(native, { maxInputTokens: 3000 })).toBe(3000)
+  const messages = Array.from({ length: 30 }, (_, index) => userText(`message ${index}`))
+  expect(await maybeCompact(messages, native, '')).toEqual(messages)
+  expect(compactionInputBudget(new DeepSeekProvider({ apiKey: 'test', model: 'custom', baseUrl: 'https://custom.example' }))).toBeUndefined()
+})
+
+it('keeps the recent token tail when pressure triggers automatic compaction', async () => {
+  const provider = Object.assign(new ReplayProvider([summary]), { contextWindow: 100_000, maxOutputTokens: 1_000 })
+  const messages = [userText('old goal '.repeat(16_000)), userText('history '.repeat(6_000)), long('recent request')]
+  const compacted = await maybeCompact(messages, provider, '')
+  expect(compacted).toHaveLength(3)
+  expect(compacted.slice(1)).toEqual(messages.slice(1))
+  expect(provider.calls).toHaveLength(1)
 })

@@ -33,6 +33,8 @@ interface DeepSeekMessagesResponse {
  */
 export class DeepSeekProvider implements LLMProvider {
   readonly name = 'deepseek-native'
+  readonly contextWindow?: number
+  readonly maxOutputTokens?: number
   private readonly baseUrl: string
   private readonly maxTokens: number
   private readonly fetchImpl: typeof fetch
@@ -40,6 +42,10 @@ export class DeepSeekProvider implements LLMProvider {
   constructor(private readonly config: DeepSeekProviderConfig) {
     this.baseUrl = (config.baseUrl ?? 'https://api.deepseek.com/anthropic').replace(/\/+$/, '')
     this.maxTokens = config.maxTokens ?? 8192
+    if ((config.model === 'deepseek-flash' || config.model === 'deepseek-v4-pro') && (!config.baseUrl || this.baseUrl === 'https://api.deepseek.com/anthropic')) {
+      this.contextWindow = 1_048_576
+      this.maxOutputTokens = this.maxTokens
+    }
     this.fetchImpl = config.fetchImpl ?? fetch
   }
 

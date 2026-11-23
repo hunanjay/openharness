@@ -13,8 +13,11 @@ export type StreamDelta =
 
 export interface LLMProvider {
   readonly name: string
-  /** Exact input-token count for this provider's serialized request, including system and tools. */
-  countInputTokens?(system: string, messages: readonly Message[], tools: readonly ToolSchema[]): number
+  /** Context and output limits when known for the selected model. */
+  readonly contextWindow?: number
+  readonly maxOutputTokens?: number
+  /** Count the serialized request, including system and tools; declare whether the count is exact. */
+  countInputTokens?(system: string, messages: readonly Message[], tools: readonly ToolSchema[], signal?: AbortSignal): number | { tokens: number; exact: boolean } | Promise<number | { tokens: number; exact: boolean }>
   complete(
     system: string,
     messages: readonly Message[],

@@ -166,9 +166,15 @@ export class SqliteSessionPersistence implements SessionPersistence {
   forSession(sessionId: string): SessionStoreHandle {
     const safeId = sanitizeSessionId(sessionId)
     return {
-      save: (id, messages, title) => this.save(id, messages, title),
+      save: (id, messages, title) => {
+        if (sanitizeSessionId(id) !== safeId) throw new Error('Session handle ID mismatch')
+        this.save(safeId, messages, title)
+      },
       load: () => this.load(safeId),
-      appendEvent: event => this.appendEvent(event),
+      appendEvent: event => {
+        if (sanitizeSessionId(event.sessionId) !== safeId) throw new Error('Session handle ID mismatch')
+        this.appendEvent(event)
+      },
     }
   }
 

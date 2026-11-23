@@ -29,6 +29,7 @@ export interface SessionPersistence {
   save(sessionId: string, messages: readonly Message[], title?: string): void
   load(sessionId: string): SessionSnapshot | undefined
   list(): SessionSummary[]
+  listTraces(): SessionEvent[]
   delete(sessionId: string): boolean
   forSession(sessionId: string): SessionStoreHandle
 }

@@ -60,8 +60,11 @@ interface OpenAIChatResponse {
  */
 export class OpenAICompatibleProvider implements LLMProvider {
   readonly name: string
+  readonly contextWindow?: number
+  readonly maxOutputTokens?: number
   private readonly baseUrl: string
   private readonly fetchImpl: typeof fetch
+  readonly countInputTokens?: NonNullable<LLMProvider['countInputTokens']>
 
   constructor(private readonly config: OpenAIProviderConfig) {
     this.name = config.vendor ?? 'openai-compatible'
@@ -71,6 +74,39 @@ export class OpenAICompatibleProvider implements LLMProvider {
     }
     this.baseUrl = resolvedBase.replace(/\/+$/, '')
     this.fetchImpl = config.fetchImpl ?? fetch
+    if (config.vendor === 'deepseek' && this.baseUrl === OPENAI_COMPATIBLE_BASE_URLS.deepseek && (config.model === 'deepseek-flash' || config.model === 'deepseek-v4-pro')) {
+      this.contextWindow = 1_048_576
+      this.maxOutputTokens = config.maxTokens ?? 256_000
+    }
+    if (config.vendor === 'volcengine' && this.baseUrl === OPENAI_COMPATIBLE_BASE_URLS.volcengine) {
+      this.countInputTokens = async (system, messages, tools, signal) => {
+        assertSupportedMessages(messages)
+        const res = await this.fetchImpl('https://ark.cn-beijing.volces.com/api/compatible/v1/messages/count_tokens', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-api-key': config.apiKey },
+          body: JSON.stringify({
+            model: config.model,
+            ...(system.trim() ? { system } : {}),
+            messages: messages.map(message => ({
+              role: message.role,
+              content: message.content.map(block => block.type === 'tool_result'
+                ? { type: 'tool_result', tool_use_id: block.toolUseId, content: block.content, ...(block.isError ? { is_error: true } : {}) }
+                : block),
+            })),
+            ...(tools.length ? { tools: tools.map(tool => ({ name: tool.name, description: tool.description, input_schema: tool.inputSchema })) } : {}),
+          }),
+          ...(signal ? { signal } : {}),
+        })
+        if (!res.ok) {
+          const text = await res.text().catch(() => '')
+          throw new Error(`volcengine token counting error (${res.status}): ${text || res.statusText}`)
+        }
+        const data = await res.json() as { input_tokens?: unknown }
+        if (!Number.isSafeInteger(data.input_tokens) || (data.input_tokens as number) < 0) throw new Error('volcengine token counting returned invalid input_tokens')
+        // Messages and Chat Completions may serialize the same conversation differently.
+        return { tokens: data.input_tokens as number, exact: false }
+      }
+    }
   }
 
   async complete(

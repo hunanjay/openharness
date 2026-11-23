@@ -1,5 +1,5 @@
 import { buildSystemPrompt, type SystemPromptOptions } from '../context/builder.js'
-import { measureInputTokens, maybeCompact, type CompactionOptions } from '../context/compaction.js'
+import { compactionInputBudget, measureInputTokens, maybeCompact, type CompactionOptions } from '../context/compaction.js'
 import type { HarnessHooks } from '../extensions/hooks.js'
 import { runProvider, type LLMProvider } from '../providers/base.js'
 import type { Policy } from '../safety/permissions.js'
@@ -83,11 +83,11 @@ export async function run(options: RunOptions): Promise<RunResult> {
       compacted = await maybeCompact(messages, options.provider, system, options.compaction, signal, toolSchemas)
     } catch (error) {
       if (signal.aborted) throw error
-      const threshold = options.compaction?.maxInputTokens
+      const threshold = compactionInputBudget(options.provider, options.compaction)
       let continued = false
       if (threshold !== undefined && options.provider.countInputTokens) {
         try {
-          const measurement = measureInputTokens(options.provider, system, messages, toolSchemas)
+          const measurement = await measureInputTokens(options.provider, system, messages, toolSchemas, signal)
           continued = measurement.exact && measurement.tokens <= threshold
         } catch { /* An unreliable token count cannot justify fallback. */ }
       }

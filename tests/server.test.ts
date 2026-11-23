@@ -1,6 +1,6 @@
 import { request } from 'node:http'
 import { spawn } from 'node:child_process'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -68,6 +68,31 @@ describe('local web server', () => {
     await Promise.all([post('/api/abort', { runId: 'parallel1' }), post('/api/abort', { runId: 'parallel2' })])
     await Promise.all([firstReader.read(), secondReader.read()])
     await Promise.all([firstReader.cancel(), secondReader.cancel()])
+  })
+
+  it('accepts an injected JSONL persistence implementation', async () => {
+    const isolated = mkdtempSync(join(tmpdir(), 'openharness-injected-'))
+    const traces = pathToFileURL(resolve('src/state/traces.ts')).href
+    const script = `import { createHarnessServer } from ${JSON.stringify(source)}; import { JsonlSessionPersistence } from ${JSON.stringify(traces)}; const s = createHarnessServer(new JsonlSessionPersistence('./logs')); s.listen(0, '127.0.0.1', () => console.log(s.address().port));`
+    const server = spawn(process.execPath, ['--import', pathToFileURL(resolve('node_modules/tsx/dist/loader.mjs')).href, '--input-type=module', '-e', script], { cwd: isolated, stdio: ['ignore', 'pipe', 'pipe'] })
+    try {
+      const port = await new Promise<string>((resolvePort, reject) => {
+        server.stdout!.once('data', chunk => resolvePort(String(chunk).trim()))
+        server.once('exit', code => reject(new Error(`server exited ${code}`)))
+        server.once('error', reject)
+      })
+      const url = `http://127.0.0.1:${port}`
+      const response = await fetch(`${url}/api/run`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ runId: 'injected-run', sessionId: 'injected-session', task: 'test', provider: 'replay', policy: { write_file: 'deny', read_file: 'deny' } }) })
+      expect(response.status).toBe(200)
+      await response.text()
+      const traces = await (await fetch(`${url}/api/traces`)).json() as { traces: Array<{ sessionId: string }> }
+      expect(traces.traces.some(trace => trace.sessionId === 'injected-session')).toBe(true)
+      expect(existsSync(join(isolated, '.openharness', 'sessions.db'))).toBe(false)
+    } finally {
+      server.kill()
+      await new Promise<void>(resolveExit => server.once('exit', () => resolveExit()))
+      rmSync(isolated, { recursive: true, force: true })
+    }
   })
 
 })

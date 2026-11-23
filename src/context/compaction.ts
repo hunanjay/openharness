@@ -2,9 +2,9 @@ import { userText, type Message } from '../core/messages.js'
 import type { LLMProvider, ToolSchema } from '../providers/base.js'
 
 export interface CompactionOptions {
-  /** Compact when message count exceeds this threshold. Defaults to 24. */
+  /** Compact when message count exceeds this threshold. Defaults to 24 when model limits are unknown. */
   readonly maxMessages?: number
-  /** Number of recent messages to preserve verbatim. Defaults to 6. */
+  /** Number of recent messages to preserve verbatim. Defaults to 6 when model limits are unknown. */
   readonly keepRecent?: number
   /** Input-token threshold; model limits and output headroom must be configured by the caller. */
   readonly maxInputTokens?: number
@@ -20,11 +20,25 @@ export function estimateInputTokens(system: string, messages: readonly Message[]
 }
 
 /** Prefer a provider's exact request count; otherwise use an approximate size estimate. */
-export function measureInputTokens(provider: LLMProvider, system: string, messages: readonly Message[], tools: readonly ToolSchema[] = []): { tokens: number; exact: boolean } {
+export async function measureInputTokens(provider: LLMProvider, system: string, messages: readonly Message[], tools: readonly ToolSchema[] = [], signal?: AbortSignal): Promise<{ tokens: number; exact: boolean }> {
   if (!provider.countInputTokens) return { tokens: estimateInputTokens(system, messages, tools), exact: false }
-  const tokens = provider.countInputTokens(system, messages, tools)
-  if (!Number.isSafeInteger(tokens) || tokens < 0) throw new Error('Provider returned an invalid input token count')
-  return { tokens, exact: true }
+  const count = await provider.countInputTokens(system, messages, tools, signal)
+  const measurement = typeof count === 'number' ? { tokens: count, exact: true } : count
+  if (!measurement || !Number.isSafeInteger(measurement.tokens) || measurement.tokens < 0 || typeof measurement.exact !== 'boolean') throw new Error('Provider returned an invalid input token count')
+  return measurement
+}
+
+/** Resolve DSH-style pressure thresholds only for providers with known model limits. */
+export function compactionInputBudget(provider: LLMProvider, options: CompactionOptions = {}): number | undefined {
+  if (options.maxInputTokens !== undefined) {
+    if (!Number.isSafeInteger(options.maxInputTokens) || options.maxInputTokens <= 0) throw new Error('Context compaction: maxInputTokens must be a positive integer')
+    return options.maxInputTokens
+  }
+  if (provider.contextWindow === undefined || provider.maxOutputTokens === undefined) return undefined
+  if (!Number.isSafeInteger(provider.contextWindow) || provider.contextWindow <= 0 || !Number.isSafeInteger(provider.maxOutputTokens) || provider.maxOutputTokens < 0) throw new Error('Context compaction: invalid model limits')
+  const available = provider.contextWindow - provider.maxOutputTokens - 65_536
+  if (available <= 0) throw new Error('Context compaction: model limits leave no input budget')
+  return Math.floor(Math.min(provider.contextWindow * 0.8, available))
 }
 
 /** Replace an older, tool-balanced prefix with a model-generated checkpoint. */
@@ -36,12 +50,23 @@ export async function maybeCompact(
   signal?: AbortSignal,
   tools: readonly ToolSchema[] = [],
 ): Promise<Message[]> {
-  const maxMessages = options.maxMessages ?? 24
-  const keepRecent = options.keepRecent ?? 6
-  const overBudget = (input: readonly Message[]) => options.maxInputTokens !== undefined && measureInputTokens(provider, system, input, tools).tokens > options.maxInputTokens
-  if (messages.length <= maxMessages && !overBudget(messages)) return [...messages]
-  if (keepRecent < 1 || messages.length <= keepRecent + 1) {
-    if (overBudget(messages)) throw new Error('Context compaction failed: request exceeds the configured input budget and no safe history can be compacted')
+  const budget = compactionInputBudget(provider, options)
+  const maxMessages = options.maxMessages ?? (provider.contextWindow === undefined || provider.maxOutputTokens === undefined ? 24 : Infinity)
+  let keepRecent = options.keepRecent ?? 6
+  if (options.keepRecent === undefined && provider.contextWindow !== undefined && provider.maxOutputTokens !== undefined) {
+    const retainTokens = Math.floor((provider.contextWindow - provider.maxOutputTokens) * 0.16)
+    let retained = 0
+    keepRecent = 0
+    for (let i = messages.length - 1; i >= 0 && retained < retainTokens; i--) {
+      retained += estimateInputTokens('', [messages[i]!])
+      keepRecent++
+    }
+  }
+  const overBudget = async (input: readonly Message[]) => budget !== undefined && (await measureInputTokens(provider, system, input, tools, signal)).tokens > budget
+  const initiallyOverBudget = await overBudget(messages)
+  if (messages.length <= maxMessages && !initiallyOverBudget) return [...messages]
+  if (keepRecent < 1 || messages.length <= keepRecent) {
+    if (initiallyOverBudget) throw new Error('Context compaction failed: request exceeds the configured input budget and no safe history can be compacted')
     return [...messages]
   }
 
@@ -58,7 +83,7 @@ export async function maybeCompact(
     if (pending.size === 0) splitAt = i + 1
   }
   if (!splitAt || messages.slice(splitAt).some((message, index) => index === 0 && message.content.some(block => block.type === 'tool_result'))) {
-    if (overBudget(messages)) throw new Error('Context compaction failed: no tool-balanced history fits the configured input budget')
+    if (initiallyOverBudget) throw new Error('Context compaction failed: no tool-balanced history fits the configured input budget')
     return [...messages]
   }
 
@@ -69,9 +94,12 @@ export async function maybeCompact(
   const summary = result.content.filter(block => block.type === 'text').map(block => block.text).join('\n').trim()
   if (result.stopReason !== 'end_turn' || !summary || result.content.some(block => block.type === 'tool_use')) throw new Error('Context compaction failed: the summary was incomplete or empty')
   const checkpoint = userText(`[Earlier conversation checkpoint]\n${summary}`)
-  if (measureInputTokens(provider, system, [checkpoint], tools).tokens >= measureInputTokens(provider, system, older, tools).tokens) throw new Error('Context compaction failed: the summary did not reduce context size')
+  const count = async (input: readonly Message[]) => budget !== undefined
+    ? (await measureInputTokens(provider, system, input, tools, signal)).tokens
+    : estimateInputTokens(system, input, tools)
+  if (await count([checkpoint]) >= await count(older)) throw new Error('Context compaction failed: the summary did not reduce context size')
   const compacted = [checkpoint, ...messages.slice(splitAt)]
-  if (overBudget(compacted)) {
+  if (await overBudget(compacted)) {
     if (splitAt === 1) throw new Error('Context compaction failed: the retained context exceeds the configured input budget')
     return maybeCompact(compacted, provider, system, options, signal, tools)
   }

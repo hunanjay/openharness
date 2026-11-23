@@ -289,3 +289,31 @@ it('accepts SSE line endings split across network chunks', async () => {
   for await (const event of provider.stream('', [], [])) events.push(event)
   expect(events.at(-1)).toMatchObject({ type: 'done', response: { content: [{ type: 'text', text: 'ok' }] } })
 })
+
+
+it('uses the Volcengine token-count endpoint with the configured model and request context', async () => {
+  let url = ''
+  let body: Record<string, unknown> = {}
+  let headers: Record<string, string> = {}
+  const provider = new OpenAICompatibleProvider({ vendor: 'volcengine', apiKey: 'test', model: 'doubao-test', fetchImpl: async (input, init) => {
+    url = String(input); body = JSON.parse(String(init?.body)); headers = init?.headers as Record<string, string>
+    return new globalThis.Response(JSON.stringify({ input_tokens: 123 }), { status: 200 })
+  } })
+  const messages = [{ role: 'user' as const, content: [{ type: 'tool_result' as const, toolUseId: 'call', content: 'result', isError: true }] }]
+  expect(await provider.countInputTokens!('instructions', messages, sampleTools)).toEqual({ tokens: 123, exact: false })
+  expect(url).toBe('https://ark.cn-beijing.volces.com/api/compatible/v1/messages/count_tokens')
+  expect(headers['x-api-key']).toBe('test')
+  expect(body).toEqual({ model: 'doubao-test', system: 'instructions', messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call', content: 'result', is_error: true }] }], tools: [{ name: 'read_file', description: 'Read file', input_schema: sampleTools[0]!.inputSchema }] })
+})
+
+it('does not send a custom endpoint credential to the default Volcengine counter', async () => {
+  const provider = new OpenAICompatibleProvider({ vendor: 'volcengine', baseUrl: 'https://custom.example/v1', apiKey: 'test', model: 'custom' })
+  expect(provider.countInputTokens).toBeUndefined()
+})
+
+it('reports Volcengine token counting errors without pretending the count is exact', async () => {
+  for (const response of [new globalThis.Response('unavailable', { status: 429 }), new globalThis.Response('{"input_tokens":-1}', { status: 200 })]) {
+    const provider = new OpenAICompatibleProvider({ vendor: 'volcengine', apiKey: 'test', model: 'doubao-test', fetchImpl: async () => response })
+    await expect(provider.countInputTokens!('', [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }], [])).rejects.toThrow('token counting')
+  }
+})
