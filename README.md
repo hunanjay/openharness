@@ -38,3 +38,22 @@ npm install
 npm run typecheck
 npm test
 ```
+
+## System prompts
+
+Pass `system` to `run()` to configure the base prompt and ordered sections:
+
+```ts
+system: {
+  basePrompt: 'You are a coding assistant.',
+  includeRuntimeContext: true,
+  variables: { language: 'Chinese' },
+  sections: [
+    { name: 'language', order: 10, text: 'Respond in {{language}}.' },
+    { name: 'provider', order: 20, text: context => `Provider: ${context.provider}` },
+  ],
+  memoryFiles: ['AGENTS.md'],
+}
+```
+
+Sections are sorted by order and then name and evaluated before each model request. `cwd`, `provider`, `model`, and explicitly supplied variables are available for interpolation; unknown variables and duplicate section names cause an error. Set `interpolate: false` for literal section text. Memory files are explicitly selected, read as literal text, and must come from trusted configuration; they are not automatically discovered or sandboxed. The actual assembled prompt is included in each recorded LLM response event.

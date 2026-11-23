@@ -76,7 +76,7 @@ export async function run(options: RunOptions): Promise<RunResult> {
     turns = turn
     events.emit({ type: 'turn/start', turn, timestamp: Date.now() })
 
-    const system = buildSystemPrompt({ cwd, ...options.system })
+    const system = buildSystemPrompt({ cwd, provider: options.provider.name, ...(options.session?.model ? { model: options.session.model } : {}), ...options.system })
     const beforeCount = messages.length
     const compacted = await maybeCompact(messages, options.provider, system, options.compaction, signal)
     if (compacted.length !== messages.length || compacted.some((message, index) => message !== messages[index])) {
