@@ -12,8 +12,9 @@ export type HarnessEvent =
   | { readonly type: 'tool/start'; readonly turn: number; readonly tool: string; readonly callId: string; readonly timestamp: number }
   | { readonly type: 'tool/error'; readonly turn: number; readonly tool: string; readonly callId: string; readonly durationMs: number; readonly error: string; readonly timestamp: number }
   | { readonly type: 'tool/result'; readonly turn: number; readonly tool: string; readonly callId: string; readonly input: Record<string, unknown>; readonly output: string; readonly isError: boolean; readonly durationMs: number; readonly timestamp: number }
+  | { readonly type: 'context/compact_error'; readonly turn: number; readonly error: string; readonly continued: boolean; readonly timestamp: number }
   | { readonly type: 'context/compact'; readonly turn: number; readonly beforeCount: number; readonly afterCount: number; readonly messages: readonly Message[]; readonly timestamp: number }
-  | { readonly type: 'run/end'; readonly reason: 'completed' | 'max_turns' | 'stopped' | 'failed'; readonly turns: number; readonly durationMs?: number; readonly error?: string; readonly timestamp: number }
+  | { readonly type: 'run/end'; readonly reason: 'completed' | 'max_turns' | 'max_tokens' | 'stopped' | 'failed'; readonly turns: number; readonly durationMs?: number; readonly error?: string; readonly timestamp: number }
 
 export type EventListener = (event: HarnessEvent) => void
 
@@ -27,7 +28,7 @@ export class EventBus {
     this.history.push(event)
     if (this.traceFilePath) {
       mkdirSync(dirname(this.traceFilePath), { recursive: true })
-      appendFileSync(this.traceFilePath, `${JSON.stringify(event)}\n`, 'utf8')
+      appendFileSync(this.traceFilePath, `${JSON.stringify(event)}\n`, { encoding: 'utf8', mode: 0o600 })
     }
     for (const listener of this.listeners) {
       listener(event)

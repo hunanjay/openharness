@@ -31,3 +31,21 @@ it('recovers an interrupted tool call and records rewinds without erasing traces
     expect(listTraces(dir)).toHaveLength(2)
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
+
+it.skipIf(process.platform === 'win32')('creates trace and spill files with owner-only permissions', async () => {
+  const { statSync } = await import('node:fs')
+  const { EventBus } = await import('../src/core/events.js')
+  const { ToolRegistry } = await import('../src/tools/base.js')
+  const dir = mkdtempSync(join(tmpdir(), 'permissions-'))
+  try {
+    const store = new SessionStore(join(dir, 'session.jsonl'))
+    store.save('s1', [])
+    const events = new EventBus(join(dir, 'trace.jsonl'))
+    events.emit({ type: 'run/start', task: 'test', timestamp: 1 })
+    const registry = new ToolRegistry({ maxOutputChars: 1 }).register({ name: 'x', description: '', inputSchema: {}, run: () => ({ content: 'long output' }) })
+    const result = await registry.run('x', {}, { signal: new AbortController().signal }, dir)
+    const spill = result.content.match(/saved to: ([^\]]+)/)?.[1]
+    expect(spill).toBeDefined()
+    for (const file of [join(dir, 'session.jsonl'), join(dir, 'trace.jsonl'), spill!]) expect(statSync(file).mode & 0o777).toBe(0o600)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})

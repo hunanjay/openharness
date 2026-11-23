@@ -1,3 +1,4 @@
+import { assertSupportedMessages } from '../core/messages.js'
 import type { ContentBlock, Message, Response, ThinkingBlock, ToolResultBlock, ToolUseBlock } from '../core/messages.js'
 import type { LLMProvider, StreamDelta, ToolSchema } from './base.js'
 import { parseSseStream } from '../utils/sse.js'
@@ -78,6 +79,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
     tools: readonly ToolSchema[],
     signal?: AbortSignal,
   ): Promise<Response> {
+    assertSupportedMessages(messages)
     const body: Record<string, unknown> = {
       model: this.config.model,
       messages: toOpenAIMessages(system, messages),
@@ -121,6 +123,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
       throw new Error(`${this.name} API returned no choices`)
     }
 
+    if (choice.message.content != null && typeof choice.message.content !== 'string') throw new Error('Unsupported response content')
     const content: ContentBlock[] = []
     if (choice.message.reasoning_content) {
       content.push({ type: 'thinking', thinking: choice.message.reasoning_content })
@@ -133,8 +136,9 @@ export class OpenAICompatibleProvider implements LLMProvider {
       try {
         parsedInput = tc.function.arguments ? (JSON.parse(tc.function.arguments) as Record<string, unknown>) : {}
       } catch {
-        parsedInput = { _raw: tc.function.arguments }
+        throw new Error(`OpenAI-compatible response returned invalid tool arguments for ${tc.function.name}`)
       }
+      if (!tc.id || !tc.function.name || !parsedInput || typeof parsedInput !== 'object' || Array.isArray(parsedInput)) throw new Error('OpenAI-compatible response returned an invalid tool call')
       content.push({
         type: 'tool_use',
         id: tc.id,
@@ -143,6 +147,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
       })
     }
 
+    assertSupportedMessages([{ role: 'assistant', content }])
     const stopReason = mapOpenAIFinishReason(choice.finish_reason, content)
     return {
       content,
@@ -164,6 +169,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
     tools: readonly ToolSchema[],
     signal?: AbortSignal,
   ): AsyncIterable<StreamDelta> {
+    assertSupportedMessages(messages)
     const body: Record<string, unknown> = {
       model: this.config.model,
       stream: true,
@@ -206,12 +212,13 @@ export class OpenAICompatibleProvider implements LLMProvider {
     let thinkingText = ''
     let answerText = ''
     let finishReason: string | null | undefined
+    let streamDone = false
     let usage: { inputTokens: number; outputTokens: number } | undefined
     const toolCalls = new Map<number, { id: string; name: string; args: string }>()
 
     for await (const frame of parseSseStream(res.body)) {
       signal?.throwIfAborted()
-      if (frame.data === '[DONE]') break
+      if (frame.data === '[DONE]') { streamDone = true; break }
       const chunk = JSON.parse(frame.data) as {
         choices?: Array<{
           delta?: {
@@ -228,6 +235,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
         usage?: { prompt_tokens?: number; completion_tokens?: number }
       }
 
+      if ('error' in chunk) throw new Error(`OpenAI-compatible stream error: ${frame.data}`)
       if (chunk.usage) {
         usage = {
           inputTokens: chunk.usage.prompt_tokens ?? 0,
@@ -241,6 +249,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
 
       const delta = choice.delta
       if (!delta) continue
+      if ((delta.content != null && typeof delta.content !== 'string') || 'audio' in delta) throw new Error('Unsupported streaming content')
 
       if (delta.reasoning_content) {
         thinkingText += delta.reasoning_content
@@ -260,6 +269,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
       }
     }
 
+    if (!streamDone || !finishReason) throw new Error('OpenAI-compatible stream ended without a complete response')
     const content: ContentBlock[] = []
     if (thinkingText) content.push({ type: 'thinking', thinking: thinkingText })
     if (answerText) content.push({ type: 'text', text: answerText })
@@ -268,8 +278,9 @@ export class OpenAICompatibleProvider implements LLMProvider {
       try {
         parsedInput = tc.args ? (JSON.parse(tc.args) as Record<string, unknown>) : {}
       } catch {
-        parsedInput = { _raw: tc.args }
+        throw new Error(`OpenAI-compatible stream returned invalid tool arguments for ${tc.name}`)
       }
+      if (!tc.id || !tc.name || !parsedInput || typeof parsedInput !== 'object' || Array.isArray(parsedInput)) throw new Error('OpenAI-compatible stream returned an invalid tool call')
       content.push({ type: 'tool_use', id: tc.id, name: tc.name, input: parsedInput })
     }
 

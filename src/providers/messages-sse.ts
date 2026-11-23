@@ -37,6 +37,7 @@ export async function* streamMessagesSse(
 ): AsyncIterable<StreamDelta> {
   const blocks = new Map<number, ActiveBlock>()
   let stopReasonRaw: string | undefined
+  let messageStopped = false
   let inputTokens = 0
   let outputTokens = 0
 
@@ -45,6 +46,8 @@ export async function* streamMessagesSse(
     if (!frame.data || frame.data === '[DONE]') continue
     const ev = JSON.parse(frame.data) as MessagesSseEvent
 
+    if (ev.type === 'error' || frame.event === 'error') throw new Error(`Messages stream error: ${frame.data}`)
+    if (ev.type === 'message_stop') messageStopped = true
     if (ev.type === 'message_start' && ev.usage) {
       inputTokens = ev.usage.input_tokens ?? inputTokens
     } else if (ev.type === 'content_block_start' && ev.index !== undefined && ev.content_block) {
@@ -58,6 +61,8 @@ export async function* streamMessagesSse(
         })
       } else if (ev.content_block.type === 'tool_use') {
         blocks.set(ev.index, { type: 'tool_use', id: ev.content_block.id, name: ev.content_block.name, rawJson: '' })
+      } else {
+        throw new Error('Unsupported streaming content block')
       }
     } else if (ev.type === 'content_block_delta' && ev.index !== undefined && ev.delta) {
       const block = blocks.get(ev.index)
@@ -79,6 +84,8 @@ export async function* streamMessagesSse(
     }
   }
 
+  if (!messageStopped || !stopReasonRaw) throw new Error('Messages stream ended without a complete response')
+
   const content: ContentBlock[] = [...blocks.entries()]
     .sort((a, b) => a[0] - b[0])
     .map(([, block]): ContentBlock => {
@@ -94,8 +101,9 @@ export async function* streamMessagesSse(
       try {
         input = block.rawJson ? (JSON.parse(block.rawJson) as Record<string, unknown>) : {}
       } catch {
-        input = { _raw: block.rawJson }
+        throw new Error(`Messages stream returned invalid tool arguments for ${block.name}`)
       }
+      if (!block.id || !block.name || !input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Messages stream returned an invalid tool call')
       return { type: 'tool_use', id: block.id, name: block.name, input }
     })
 

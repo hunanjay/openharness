@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { existsSync, mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -52,6 +53,7 @@ interface PendingApproval {
 
 const pendingApprovals = new Map<string, PendingApproval>()
 const activeRuns = new Map<string, AbortController>()
+const activeSessions = new Set<string>()
 
 interface RunPayload {
   readonly runId: string
@@ -185,6 +187,27 @@ function loadAsset(urlPath: string): { content: Buffer; contentType: string } | 
 export function createHarnessServer() {
   return createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+    const host = req.headers.host
+    let allowedHost = false
+    try {
+      const parsed = new URL(`http://${host}`)
+      allowedHost = ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname) && Number(parsed.port || 80) === req.socket.localPort
+    } catch { /* Reject malformed hosts. */ }
+    if (!allowedHost) {
+      res.writeHead(403); res.end('Forbidden'); return
+    }
+    if (url.pathname.startsWith('/api/') && req.method !== 'GET' && req.method !== 'HEAD') {
+      const origin = req.headers.origin
+      const allowedOrigins = [`http://${host}`, 'http://localhost:5173', 'http://127.0.0.1:5173']
+      if ((origin && !allowedOrigins.includes(origin)) || req.headers['sec-fetch-site'] === 'cross-site') {
+        res.writeHead(403); res.end('Forbidden'); return
+      }
+      if (req.method === 'POST' || (req.method === 'DELETE' && url.pathname === '/api/credentials')) {
+        if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] ?? '')) {
+          res.writeHead(415); res.end('Expected application/json'); return
+        }
+      }
+    }
 
     if (req.method === 'GET' && !url.pathname.startsWith('/api/')) {
       const asset = loadAsset(url.pathname)
@@ -245,6 +268,7 @@ export function createHarnessServer() {
           return
         }
         if (req.method === 'DELETE') {
+          if (activeSessions.has(sessionId)) { res.writeHead(409, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: 'Session is active' })); return }
           const deleted = sessionDb.delete(sessionId)
           res.writeHead(200, { 'Content-Type': 'application/json' })
           res.end(JSON.stringify({ deleted, sessions: sessionDb.list() }))
@@ -282,6 +306,13 @@ export function createHarnessServer() {
 
     if (req.method === 'POST' && url.pathname === '/api/run') {
       const payload = await readJsonBody<RunPayload>(req)
+      const sessionId = payload.sessionId ? sanitizeSessionId(payload.sessionId) : `s-${randomUUID()}`
+      if (activeSessions.has(sessionId) || activeRuns.has(payload.runId)) {
+        res.writeHead(409, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Session or run is already active' }))
+        return
+      }
+      activeSessions.add(sessionId)
       res.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-cache',
@@ -291,7 +322,8 @@ export function createHarnessServer() {
       const controller = new AbortController()
       activeRuns.set(payload.runId, controller)
 
-      const sessionId = payload.sessionId ? sanitizeSessionId(payload.sessionId) : `s-${Date.now()}`
+      let unsub = () => {}
+      try {
       const sessionStore = sessionDb.forSession(sessionId)
       if (payload.rewindToUserTurn !== undefined) {
         const existing = sessionStore.load()
@@ -302,7 +334,7 @@ export function createHarnessServer() {
       sendSse(res, 'session', { sessionId })
 
       const events = new EventBus()
-      const unsub = events.on((ev: HarnessEvent) => {
+      unsub = events.on((ev: HarnessEvent) => {
         const trace = { ...ev, sessionId, runId: payload.runId, provider: payload.provider, model: payload.model?.trim() || '' }
         sendSse(res, 'trace', trace)
       })
@@ -318,7 +350,6 @@ export function createHarnessServer() {
       const tools = new ToolRegistry().register(createReadFileTool(workspace)).register(createWriteFileTool(workspace))
       const policy = new RulePolicy({ allow, deny, defaultVerdict: 'ask' })
 
-      try {
         const provider = buildProvider(payload)
         const result = await run({
           task: payload.task,
@@ -372,6 +403,7 @@ export function createHarnessServer() {
       } finally {
         unsub()
         activeRuns.delete(payload.runId)
+        activeSessions.delete(sessionId)
         res.end()
       }
       return

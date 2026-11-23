@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { assistantMessage, toolResultBlock, userText, type Message, type ToolResultBlock } from '../core/messages.js'
@@ -30,6 +30,7 @@ export class SqliteSessionPersistence implements SessionPersistence {
   constructor(dbPath: string) {
     if (dbPath !== ':memory:') {
       mkdirSync(dirname(dbPath), { recursive: true })
+      closeSync(openSync(dbPath, 'a', 0o600))
     }
     this.db = new DatabaseSync(dbPath)
     this.db.exec(`

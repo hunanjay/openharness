@@ -1,5 +1,5 @@
 import { buildSystemPrompt, type SystemPromptOptions } from '../context/builder.js'
-import { maybeCompact, type CompactionOptions } from '../context/compaction.js'
+import { measureInputTokens, maybeCompact, type CompactionOptions } from '../context/compaction.js'
 import type { HarnessHooks } from '../extensions/hooks.js'
 import { runProvider, type LLMProvider } from '../providers/base.js'
 import type { Policy } from '../safety/permissions.js'
@@ -38,7 +38,7 @@ export interface RunResult {
   readonly response: Response
   readonly messages: readonly Message[]
   readonly turns: number
-  readonly reason: 'completed' | 'max_turns' | 'stopped'
+  readonly reason: 'completed' | 'max_turns' | 'max_tokens' | 'stopped'
 }
 
 /**
@@ -60,7 +60,7 @@ export async function run(options: RunOptions): Promise<RunResult> {
     : [userText(options.task)]
 
   const runId = options.session?.runId ?? `run-${Date.now()}`
-  const unsubscribeSession = options.session ? events.on(event => options.session!.store.appendEvent?.({
+  const unsubscribeSession = options.session ? events.on(event => options.session!.store.appendEvent({
     ...event, sessionId: options.session!.id, runId, provider: options.provider.name, model: options.session!.model ?? '',
   }), true) : undefined
   let lastResponse: Response = { content: [], stopReason: 'end_turn' }
@@ -78,7 +78,23 @@ export async function run(options: RunOptions): Promise<RunResult> {
 
     const system = buildSystemPrompt({ cwd, provider: options.provider.name, ...(options.session?.model ? { model: options.session.model } : {}), ...options.system })
     const beforeCount = messages.length
-    const compacted = await maybeCompact(messages, options.provider, system, options.compaction, signal)
+    let compacted: Message[]
+    try {
+      compacted = await maybeCompact(messages, options.provider, system, options.compaction, signal, toolSchemas)
+    } catch (error) {
+      if (signal.aborted) throw error
+      const threshold = options.compaction?.maxInputTokens
+      let continued = false
+      if (threshold !== undefined && options.provider.countInputTokens) {
+        try {
+          const measurement = measureInputTokens(options.provider, system, messages, toolSchemas)
+          continued = measurement.exact && measurement.tokens <= threshold
+        } catch { /* An unreliable token count cannot justify fallback. */ }
+      }
+      events.emit({ type: 'context/compact_error', turn, error: error instanceof Error ? error.message : String(error), continued, timestamp: Date.now() })
+      if (!continued) throw error
+      compacted = [...messages]
+    }
     if (compacted.length !== messages.length || compacted.some((message, index) => message !== messages[index])) {
       events.emit({ type: 'context/compact', turn, beforeCount, afterCount: compacted.length, messages: compacted, timestamp: Date.now() })
       messages = compacted
@@ -108,6 +124,11 @@ export async function run(options: RunOptions): Promise<RunResult> {
       for (const block of resp.content) {
         if (block.type === 'text') ui.onText?.(block.text)
       }
+    }
+
+    if (resp.stopReason === 'max_tokens') {
+      events.emit({ type: 'run/end', reason: 'max_tokens', turns, durationMs: performance.now() - runStartedAt, timestamp: Date.now() })
+      return { response: resp, messages, turns, reason: 'max_tokens' }
     }
 
     const calls = resp.content.filter((b): b is ToolUseBlock => b.type === 'tool_use')

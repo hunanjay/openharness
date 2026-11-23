@@ -70,3 +70,13 @@ const tools = new ToolRegistry()
 ```
 
 For compatibility, `readFileTool` and `writeFileTool` still use the run's `cwd` (or the process directory). New code should bind a workspace explicitly. General-purpose tools only need the cancellation signal in their context.
+
+## Runtime boundaries
+
+Messages currently support text, thinking, tool calls and text tool results; image, audio, files and structured tool results are not supported and are rejected instead of being silently dropped. Session store adapters must persist each `appendEvent` call before returning. The web server allows one active run per session in a single process and checks local request origins; this is not multi-user authentication or a cross-process lock. Compaction uses `LLMProvider.countInputTokens` when provided; otherwise its input-token threshold is approximate. A provider counter must include the serialized system prompt, messages and tool schemas. Callers must set the input budget after reserving output space. A failed compaction only falls back to the original input when an exact provider count confirms it fits. Built-in providers do not yet supply a model-specific counter.
+
+## Local trace privacy and retention
+
+Session snapshots and trace events may contain full prompts, model responses, tool arguments, tool output, and secrets present in those values. They are stored locally without automatic redaction or expiration so that sessions can be resumed and traces inspected. Delete a session in the UI or API to remove its current SQLite records; deletion is not guaranteed to securely erase SQLite WAL files, backups, exported JSONL files, or data already sent to a model provider. The JSONL store retains its events until its session file is deleted, and independently configured EventBus traces and spilled tool output must be removed separately.
+
+New SQLite database, JSONL trace/session and spill files are created with owner-only permissions on POSIX systems; existing files keep their existing permissions, and platform or filesystem behavior can differ. Keep the storage directory and backups private. Do not put credentials in prompts or tool arguments unless you intend them to be stored and sent to the provider.

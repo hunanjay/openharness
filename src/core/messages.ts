@@ -54,3 +54,18 @@ export function toolResultBlock(toolUseId: string, content: string, isError = fa
     ? { type: 'tool_result', toolUseId, content, isError: true }
     : { type: 'tool_result', toolUseId, content }
 }
+
+/** The current provider contract supports textual messages and textual tool results only. */
+export function assertSupportedMessages(messages: readonly Message[]): void {
+  for (const message of messages) {
+    if ((message.role !== 'user' && message.role !== 'assistant') || !Array.isArray(message.content)) throw new Error('Unsupported message format')
+    for (const block of message.content) {
+      if (!block || typeof block !== 'object') throw new Error('Unsupported content block')
+      if (block.type === 'text' && typeof block.text === 'string') continue
+      if (block.type === 'thinking' && typeof block.thinking === 'string') continue
+      if (block.type === 'tool_use' && typeof block.id === 'string' && typeof block.name === 'string' && block.input && typeof block.input === 'object' && !Array.isArray(block.input)) continue
+      if (block.type === 'tool_result' && typeof block.toolUseId === 'string' && typeof block.content === 'string') continue
+      throw new Error('Unsupported content block or non-text tool result')
+    }
+  }
+}

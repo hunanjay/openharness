@@ -15,7 +15,7 @@ export async function* parseSseStream(body: ReadableStream<Uint8Array>): AsyncIt
     while (true) {
       const { done, value } = await reader.read()
       if (done) break
-      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n')
+      buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, '\n')
 
       let boundary = buffer.indexOf('\n\n')
       while (boundary !== -1) {

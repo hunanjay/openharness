@@ -1,3 +1,4 @@
+import { assertSupportedMessages } from '../core/messages.js'
 import type { ContentBlock, Message, Response } from '../core/messages.js'
 import type { LLMProvider, StreamDelta, ToolSchema } from './base.js'
 import { streamMessagesSse } from './messages-sse.js'
@@ -46,6 +47,7 @@ export class AnthropicProvider implements LLMProvider {
     tools: readonly ToolSchema[],
     signal?: AbortSignal,
   ): Promise<Response> {
+    assertSupportedMessages(messages)
     const body: Record<string, unknown> = {
       model: this.config.model,
       max_tokens: this.maxTokens,
@@ -96,6 +98,7 @@ export class AnthropicProvider implements LLMProvider {
       return { type: 'tool_use', id: block.id, name: block.name, input: block.input }
     })
 
+    assertSupportedMessages([{ role: 'assistant', content }])
     const stopReason: Response['stopReason'] =
       data.stop_reason === 'max_tokens'
         ? 'max_tokens'
@@ -123,6 +126,7 @@ export class AnthropicProvider implements LLMProvider {
     tools: readonly ToolSchema[],
     signal?: AbortSignal,
   ): AsyncIterable<StreamDelta> {
+    assertSupportedMessages(messages)
     const body: Record<string, unknown> = {
       model: this.config.model,
       max_tokens: this.maxTokens,

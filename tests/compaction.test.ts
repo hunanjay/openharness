@@ -55,3 +55,79 @@ it('persists the checkpoint before the next model call and reuses it on resume',
     expect(store.events().some(event => event.type === 'context/compact')).toBe(true)
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
+
+it('continues with the original messages after a failed summary only when the configured budget allows it', async () => {
+  const { run } = await import('../src/core/loop.js')
+  const { EventBus } = await import('../src/core/events.js')
+  const { ToolRegistry } = await import('../src/tools/base.js')
+  const { RulePolicy } = await import('../src/safety/permissions.js')
+  const { SessionStore } = await import('../src/state/session.js')
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dir = mkdtempSync(join(tmpdir(), 'fallback-'))
+  try {
+    const store = new SessionStore(join(dir, 's.jsonl'))
+    store.save('s', [long('Goal'), long('old')])
+    const provider = Object.assign(new ReplayProvider([{ stopReason: 'max_tokens', content: [{ type: 'text', text: 'partial' }] }, { stopReason: 'end_turn', content: [{ type: 'text', text: 'done' }] }]), { countInputTokens: () => 100 })
+    const events = new EventBus()
+    const result = await run({ task: 'continue', provider, tools: new ToolRegistry(), policy: new RulePolicy(), events, session: { id: 's', store }, compaction: { maxMessages: 1, keepRecent: 1, maxInputTokens: 10000 } })
+    expect(result.reason).toBe('completed')
+    expect(provider.calls[1]?.messages).toHaveLength(3)
+    expect(events.history).toContainEqual(expect.objectContaining({ type: 'context/compact_error', continued: true }))
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+it('includes the system prompt and tool schemas in the configured request budget', async () => {
+  const { estimateInputTokens } = await import('../src/context/compaction.js')
+  const messages = [long('old goal'), long('recent'), long('latest')]
+  const tools = [{ name: 'tool', description: 'x'.repeat(400), inputSchema: {} }]
+  const budget = estimateInputTokens('', messages) + 30
+  const provider = new ReplayProvider([summary])
+  expect(estimateInputTokens('system', messages, tools)).toBeGreaterThan(budget)
+  await maybeCompact(messages, provider, 'system', { maxMessages: 100, maxInputTokens: budget, keepRecent: 1 }, undefined, tools)
+  expect(provider.calls).toHaveLength(1)
+})
+
+it('reports budget pressure when the retained tail cannot fit', async () => {
+  const messages = [long('earlier'), long('recent')]
+  await expect(maybeCompact(messages, new ReplayProvider([]), '', { maxInputTokens: 1, keepRecent: 1 })).rejects.toThrow('exceeds the configured input budget')
+})
+
+it('uses provider-specific token counts for budget pressure and rejects invalid counts', async () => {
+  const calls: string[] = []
+  const provider = Object.assign(new ReplayProvider([summary]), {
+    countInputTokens: (system: string, messages: readonly Message[], tools: readonly { name: string }[]) => {
+      calls.push(`${system}:${tools[0]?.name}`)
+      return messages.length * 1000
+    },
+  })
+  const messages = [long('old goal'), long('history'), long('recent')]
+  await maybeCompact(messages, provider, 'system', { maxMessages: 100, maxInputTokens: 2500, keepRecent: 1 }, undefined, [{ name: 'x', description: '', inputSchema: {} }])
+  expect(provider.calls).toHaveLength(1)
+  expect(calls).toContain('system:x')
+  const invalid = Object.assign(new ReplayProvider([]), { countInputTokens: () => NaN })
+  await expect(maybeCompact(messages, invalid, '', { maxInputTokens: 1 })).rejects.toThrow('invalid input token count')
+})
+
+it('does not treat an estimate as proof that a failed compaction can safely continue', async () => {
+  const { run } = await import('../src/core/loop.js')
+  const { EventBus } = await import('../src/core/events.js')
+  const { ToolRegistry } = await import('../src/tools/base.js')
+  const { RulePolicy } = await import('../src/safety/permissions.js')
+  const { SessionStore } = await import('../src/state/session.js')
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dir = mkdtempSync(join(tmpdir(), 'fallback-'))
+  try {
+    const store = new SessionStore(join(dir, 's.jsonl'))
+    store.save('s', [long('Goal'), long('old')])
+    const provider = new ReplayProvider([{ stopReason: 'max_tokens', content: [{ type: 'text', text: 'partial' }] }])
+    const events = new EventBus()
+    await expect(run({ task: 'continue', provider, tools: new ToolRegistry(), policy: new RulePolicy(), events, session: { id: 's', store }, compaction: { maxMessages: 1, keepRecent: 1, maxInputTokens: 10000 } })).rejects.toThrow('Context compaction failed')
+    expect(events.history).toContainEqual(expect.objectContaining({ type: 'context/compact_error', continued: false }))
+    expect(store.load()?.messages).toHaveLength(3)
+    expect(provider.calls).toHaveLength(1)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})

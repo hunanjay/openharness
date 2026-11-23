@@ -151,3 +151,14 @@ it('records model and tool timings separately from approval', async () => {
   expect(llm?.type === 'llm/response' && llm.durationMs).toEqual(expect.any(Number))
   expect(end?.type === 'run/end' && end.durationMs).toBeGreaterThanOrEqual(20)
 })
+
+it('reports max_tokens without executing a truncated tool call', async () => {
+  let executed = false
+  const events = new EventBus()
+  const provider = new ReplayProvider([{ stopReason: 'max_tokens', content: [{ type: 'tool_use', id: '1', name: 'write', input: {} }] }])
+  const tools = new ToolRegistry().register({ name: 'write', description: '', inputSchema: {}, run() { executed = true; return { content: 'ok' } } })
+  const result = await run({ task: 'test', provider, tools, policy: new RulePolicy({ defaultVerdict: 'allow' }), events })
+  expect(result.reason).toBe('max_tokens')
+  expect(executed).toBe(false)
+  expect(events.history.at(-1)).toMatchObject({ type: 'run/end', reason: 'max_tokens' })
+})

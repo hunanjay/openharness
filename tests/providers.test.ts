@@ -217,6 +217,7 @@ describe('LLM Providers', () => {
       'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}\n\n',
       'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Hi!"}}\n\n',
       'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}\n\n',
+      'event: message_stop\ndata: {"type":"message_stop"}\n\n',
     ].join('')
 
     const mockFetch: typeof fetch = async () =>
@@ -253,4 +254,38 @@ describe('LLM Providers', () => {
       usage: { inputTokens: 5, outputTokens: 3 },
     })
   })
+})
+
+it('rejects truncated and error streams before yielding a final response', async () => {
+  const stream = (body: string): typeof fetch => async () => new globalThis.Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+  for (const body of [
+    'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n',
+    'data: {"error":{"message":"overloaded"}}\n\n',
+    'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"write_file","arguments":"{"}}]},"finish_reason":"tool_calls"}]}\n\ndata: [DONE]\n\n',
+  ]) {
+    const provider = new OpenAICompatibleProvider({ vendor: 'openai', apiKey: 'x', model: 'x', fetchImpl: stream(body) })
+    await expect(async () => { for await (const _ of provider.stream('', [], [])) {} }).rejects.toThrow()
+  }
+  for (const body of [
+    'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}\n\n',
+    'event: error\ndata: {"type":"error","error":{"message":"overloaded"}}\n\n',
+  ]) {
+    const provider = new DeepSeekProvider({ apiKey: 'x', model: 'x', fetchImpl: stream(body) })
+    await expect(async () => { for await (const _ of provider.stream('', [], [])) {} }).rejects.toThrow()
+  }
+})
+
+it('explicitly rejects unsupported multimodal message blocks', async () => {
+  const provider = new OpenAICompatibleProvider({ vendor: 'openai', apiKey: 'x', model: 'x', fetchImpl: async () => { throw new Error('request must not be sent') } })
+  const message = { role: 'user', content: [{ type: 'image', url: 'https://example.test/image.png' }] }
+  await expect(provider.complete('', [message as never], [])).rejects.toThrow('Unsupported content block')
+  await expect(async () => { for await (const _ of provider.stream('', [message as never], [])) {} }).rejects.toThrow('Unsupported content block')
+})
+
+it('accepts SSE line endings split across network chunks', async () => {
+  const chunks = ['data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\r', '\n\r', '\ndata: [DONE]\r', '\n\r', '\n']
+  const provider = new OpenAICompatibleProvider({ vendor: 'openai', apiKey: 'x', model: 'x', fetchImpl: async () => new globalThis.Response(new ReadableStream({ start(controller) { for (const chunk of chunks) controller.enqueue(new TextEncoder().encode(chunk)); controller.close() } })) })
+  const events = []
+  for await (const event of provider.stream('', [], [])) events.push(event)
+  expect(events.at(-1)).toMatchObject({ type: 'done', response: { content: [{ type: 'text', text: 'ok' }] } })
 })

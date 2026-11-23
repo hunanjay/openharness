@@ -19,7 +19,7 @@ export interface SessionSummary {
 export interface SessionStoreHandle {
   save(sessionId: string, messages: readonly Message[], title?: string): void
   load(): SessionSnapshot | undefined
-  appendEvent?(event: SessionEvent): void
+  appendEvent(event: SessionEvent): void
 }
 
 /**
@@ -61,7 +61,7 @@ export class SessionStore implements SessionStoreHandle {
       const raw = readFileSync(this.filePath, 'utf8')
       if (raw && !raw.endsWith('\n')) throw new Error('Incomplete session log; manual recovery required')
     }
-    appendFileSync(this.filePath, `${JSON.stringify(entry)}\n`, 'utf8')
+    appendFileSync(this.filePath, `${JSON.stringify(entry)}\n`, { encoding: 'utf8', mode: 0o600 })
   }
 
   save(sessionId: string, messages: readonly Message[], title?: string): void {

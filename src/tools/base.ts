@@ -79,6 +79,7 @@ export class ToolRegistry {
     try {
       const scopedCtx: ToolContext = { ...ctx, signal: controller.signal }
       const raw = await Promise.resolve(tool.run(args, scopedCtx))
+      if (!raw || typeof raw.content !== 'string') throw new Error('Tool result content must be text')
       const result = timedOut ? { content: `${raw.content}\n[Tool exceeded its timeout and may have completed side effects]`, isError: true } : raw
       return this.truncateOutput(name, result, spillDir)
     } catch (error: unknown) {
@@ -100,7 +101,7 @@ export class ToolRegistry {
     if (spillDir) {
       mkdirSync(spillDir, { recursive: true })
       const file = join(spillDir, `${name}-${Date.now()}.txt`)
-      writeFileSync(file, result.content, 'utf8')
+      writeFileSync(file, result.content, { encoding: 'utf8', mode: 0o600 })
       spillNote = `\n[Full output (${result.content.length} chars) saved to: ${file}]`
     }
 

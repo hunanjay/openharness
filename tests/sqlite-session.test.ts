@@ -99,3 +99,42 @@ it('records a failed model call without losing the user request', async () => {
     expect(db.listTraces().at(-1)).toMatchObject({ type: 'run/end', reason: 'failed', durationMs: expect.any(Number) })
   } finally { db.close() }
 })
+
+it.skipIf(process.platform === 'win32')('creates SQLite session storage with owner-only permissions', async () => {
+  const { statSync } = await import('node:fs')
+  const dir = mkdtempSync(join(tmpdir(), 'sqlite-permissions-'))
+  const path = join(dir, 'sessions.db')
+  const db = new SqliteSessionPersistence(path)
+  try { expect(statSync(path).mode & 0o777).toBe(0o600) }
+  finally { db.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+it('persists repeated compaction across multiple tool turns and resumes after reopening', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'long-session-'))
+  const path = join(dir, 'sessions.db')
+  let db = new SqliteSessionPersistence(path)
+  try {
+    const call = (id: string) => ({ stopReason: 'tool_use' as const, content: [{ type: 'tool_use' as const, id, name: 'lookup', input: {} }] })
+    const checkpoint = { stopReason: 'end_turn' as const, content: [{ type: 'text' as const, text: 'Goal: inspect configuration. Pending: finish the task.' }] }
+    const provider = new ReplayProvider([call('a'), call('b'), checkpoint, call('c'), checkpoint, { stopReason: 'end_turn', content: [{ type: 'text', text: 'finished' }] }])
+    const tools = new ToolRegistry().register({ name: 'lookup', description: '', inputSchema: {}, run: () => ({ content: 'configuration detail '.repeat(50) }) })
+    const result = await run({ task: 'inspect', provider, tools, policy: new RulePolicy({ defaultVerdict: 'allow' }), session: { id: 's1', store: db.forSession('s1'), runId: 'r1' }, compaction: { maxMessages: 4, keepRecent: 2 } })
+    expect(result.reason).toBe('completed')
+    expect(db.listTraces().filter(event => event.type === 'context/compact')).toHaveLength(2)
+    for (const call of provider.calls) {
+      const pending = new Set<string>()
+      for (const message of call.messages) for (const block of message.content) {
+        if (block.type === 'tool_use') pending.add(block.id)
+        if (block.type === 'tool_result') expect(pending.delete(block.toolUseId)).toBe(true)
+      }
+      expect(pending.size).toBe(0)
+    }
+    const before = db.load('s1')!.messages
+    db.close()
+    db = new SqliteSessionPersistence(path)
+    expect(db.load('s1')?.messages).toEqual(before)
+    const next = new ReplayProvider([{ stopReason: 'end_turn', content: [{ type: 'text', text: 'resumed' }] }])
+    await run({ task: 'continue', provider: next, tools, policy: new RulePolicy(), session: { id: 's1', store: db.forSession('s1'), runId: 'r2' } })
+    expect(next.calls[0]?.messages.slice(0, -1)).toEqual(before)
+  } finally { db.close(); rmSync(dir, { recursive: true, force: true }) }
+})

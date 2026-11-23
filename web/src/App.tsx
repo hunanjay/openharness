@@ -368,7 +368,11 @@ export default function App() {
 
   async function handleDeleteSession(sessionId: string) {
     const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' })
-    const data = (await res.json()) as { sessions?: SessionSummary[] }
+    const data = (await res.json()) as { sessions?: SessionSummary[]; error?: string }
+    if (!res.ok) {
+      window.alert(data.error ?? 'Unable to delete session')
+      return
+    }
     if (activeSessionId === sessionId) startNewSession()
     setSessions(data.sessions ?? [])
   }
@@ -435,7 +439,12 @@ export default function App() {
         }),
       })
 
-      const reader = res.body!.getReader()
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({})) as { error?: string }
+        throw new Error(data.error ?? `Request failed (${res.status})`)
+      }
+      if (!res.body) throw new Error('Response stream is unavailable')
+      const reader = res.body.getReader()
       const decoder = new TextDecoder()
       let buffer = ''
 
@@ -463,6 +472,7 @@ export default function App() {
             navigate(activePage, data.sessionId, activeModal)
             refreshSessions()
           } else if (evType === 'done') {
+            if (data.reason === 'max_tokens') appendItem({ id: `truncated-${Date.now()}`, kind: 'error', message: '模型输出达到长度上限，回复可能不完整。' })
             refreshSessions()
             refreshTraces()
           } else if (evType === 'trace') {

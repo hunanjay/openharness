@@ -62,3 +62,8 @@ it('runs injected workspace tools without a local directory or filesystem sandbo
   expect(await registry.run('read_file', { path: 'virtual' }, ctx)).toEqual({ content: 'hello' })
   expect(await registry.run('write_file', { path: 'virtual' }, ctx)).toMatchObject({ isError: true })
 })
+
+it('rejects non-text tool results instead of forwarding unsupported data', async () => {
+  const registry = new ToolRegistry().register({ name: 'structured', description: '', inputSchema: {}, run: () => ({ content: { value: 1 } } as never) })
+  expect(await registry.run('structured', {}, { signal: new AbortController().signal })).toMatchObject({ isError: true, content: expect.stringContaining('must be text') })
+})
