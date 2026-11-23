@@ -1,0 +1,337 @@
+import type { ContentBlock, Message, Response, ThinkingBlock, ToolResultBlock, ToolUseBlock } from '../core/messages.js'
+import type { LLMProvider, StreamDelta, ToolSchema } from './base.js'
+import { parseSseStream } from '../utils/sse.js'
+
+export type OpenAICompatibleVendor = 'openai' | 'deepseek' | 'volcengine' | 'qwen'
+
+export const OPENAI_COMPATIBLE_BASE_URLS: Record<OpenAICompatibleVendor, string> = {
+  openai: 'https://api.openai.com/v1',
+  deepseek: 'https://api.deepseek.com/v1',
+  volcengine: 'https://ark.cn-beijing.volces.com/api/v3',
+  qwen: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+}
+
+export interface OpenAIProviderConfig {
+  readonly vendor?: OpenAICompatibleVendor
+  readonly baseUrl?: string
+  readonly apiKey: string
+  readonly model: string
+  readonly maxTokens?: number
+  readonly thinking?: boolean
+  readonly temperature?: number
+  readonly headers?: Record<string, string>
+  readonly fetchImpl?: typeof fetch
+}
+
+interface OpenAIChatMessage {
+  role: 'system' | 'user' | 'assistant' | 'tool'
+  content: string | null
+  reasoning_content?: string
+  tool_calls?: Array<{
+    id: string
+    type: 'function'
+    function: { name: string; arguments: string }
+  }>
+  tool_call_id?: string
+}
+
+interface OpenAIChatResponse {
+  choices?: Array<{
+    message?: {
+      content?: string | null
+      reasoning_content?: string | null
+      tool_calls?: Array<{
+        id: string
+        type: 'function'
+        function: { name: string; arguments: string }
+      }>
+    }
+    finish_reason?: string | null
+  }>
+  usage?: {
+    prompt_tokens?: number
+    completion_tokens?: number
+  }
+}
+
+/**
+ * OpenAI Chat Completions compatible provider covering OpenAI, DeepSeek, Volcengine (Ark), and Qwen.
+ */
+export class OpenAICompatibleProvider implements LLMProvider {
+  readonly name: string
+  private readonly baseUrl: string
+  private readonly fetchImpl: typeof fetch
+
+  constructor(private readonly config: OpenAIProviderConfig) {
+    this.name = config.vendor ?? 'openai-compatible'
+    const resolvedBase = config.baseUrl ?? (config.vendor ? OPENAI_COMPATIBLE_BASE_URLS[config.vendor] : undefined)
+    if (!resolvedBase) {
+      throw new Error('OpenAICompatibleProvider requires either `vendor` or `baseUrl`')
+    }
+    this.baseUrl = resolvedBase.replace(/\/+$/, '')
+    this.fetchImpl = config.fetchImpl ?? fetch
+  }
+
+  async complete(
+    system: string,
+    messages: readonly Message[],
+    tools: readonly ToolSchema[],
+    signal?: AbortSignal,
+  ): Promise<Response> {
+    const body: Record<string, unknown> = {
+      model: this.config.model,
+      messages: toOpenAIMessages(system, messages),
+      ...(this.config.vendor === 'deepseek' && this.config.thinking !== undefined
+        ? { thinking: { type: this.config.thinking ? 'enabled' : 'disabled' } }
+        : {}),
+      ...(this.config.maxTokens !== undefined ? { max_tokens: this.config.maxTokens } : {}),
+      ...(this.config.temperature !== undefined ? { temperature: this.config.temperature } : {}),
+    }
+
+    if (tools.length > 0) {
+      body['tools'] = tools.map(t => ({
+        type: 'function',
+        function: {
+          name: t.name,
+          description: t.description,
+          parameters: t.inputSchema,
+        },
+      }))
+    }
+
+    const res = await this.fetchImpl(`${this.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${this.config.apiKey}`,
+        ...this.config.headers,
+      },
+      body: JSON.stringify(body),
+      ...(signal ? { signal } : {}),
+    })
+
+    if (!res.ok) {
+      const text = await res.text().catch(() => '')
+      throw new Error(`${this.name} API error (${res.status}): ${text || res.statusText}`)
+    }
+
+    const data = (await res.json()) as OpenAIChatResponse
+    const choice = data.choices?.[0]
+    if (!choice?.message) {
+      throw new Error(`${this.name} API returned no choices`)
+    }
+
+    const content: ContentBlock[] = []
+    if (choice.message.reasoning_content) {
+      content.push({ type: 'thinking', thinking: choice.message.reasoning_content })
+    }
+    if (choice.message.content) {
+      content.push({ type: 'text', text: choice.message.content })
+    }
+    for (const tc of choice.message.tool_calls ?? []) {
+      let parsedInput: Record<string, unknown> = {}
+      try {
+        parsedInput = tc.function.arguments ? (JSON.parse(tc.function.arguments) as Record<string, unknown>) : {}
+      } catch {
+        parsedInput = { _raw: tc.function.arguments }
+      }
+      content.push({
+        type: 'tool_use',
+        id: tc.id,
+        name: tc.function.name,
+        input: parsedInput,
+      })
+    }
+
+    const stopReason = mapOpenAIFinishReason(choice.finish_reason, content)
+    return {
+      content,
+      stopReason,
+      ...(data.usage
+        ? {
+            usage: {
+              inputTokens: data.usage.prompt_tokens ?? 0,
+              outputTokens: data.usage.completion_tokens ?? 0,
+            },
+          }
+        : {}),
+    }
+  }
+
+  async *stream(
+    system: string,
+    messages: readonly Message[],
+    tools: readonly ToolSchema[],
+    signal?: AbortSignal,
+  ): AsyncIterable<StreamDelta> {
+    const body: Record<string, unknown> = {
+      model: this.config.model,
+      stream: true,
+      stream_options: { include_usage: true },
+      messages: toOpenAIMessages(system, messages),
+      ...(this.config.vendor === 'deepseek' && this.config.thinking !== undefined
+        ? { thinking: { type: this.config.thinking ? 'enabled' : 'disabled' } }
+        : {}),
+      ...(this.config.maxTokens !== undefined ? { max_tokens: this.config.maxTokens } : {}),
+      ...(this.config.temperature !== undefined ? { temperature: this.config.temperature } : {}),
+    }
+
+    if (tools.length > 0) {
+      body['tools'] = tools.map(t => ({
+        type: 'function',
+        function: {
+          name: t.name,
+          description: t.description,
+          parameters: t.inputSchema,
+        },
+      }))
+    }
+
+    const res = await this.fetchImpl(`${this.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${this.config.apiKey}`,
+        ...this.config.headers,
+      },
+      body: JSON.stringify(body),
+      ...(signal ? { signal } : {}),
+    })
+
+    if (!res.ok || !res.body) {
+      const text = await res.text().catch(() => '')
+      throw new Error(`${this.name} API error (${res.status}): ${text || res.statusText}`)
+    }
+
+    let thinkingText = ''
+    let answerText = ''
+    let finishReason: string | null | undefined
+    let usage: { inputTokens: number; outputTokens: number } | undefined
+    const toolCalls = new Map<number, { id: string; name: string; args: string }>()
+
+    for await (const frame of parseSseStream(res.body)) {
+      signal?.throwIfAborted()
+      if (frame.data === '[DONE]') break
+      const chunk = JSON.parse(frame.data) as {
+        choices?: Array<{
+          delta?: {
+            content?: string | null
+            reasoning_content?: string | null
+            tool_calls?: Array<{
+              index?: number
+              id?: string
+              function?: { name?: string; arguments?: string }
+            }>
+          }
+          finish_reason?: string | null
+        }>
+        usage?: { prompt_tokens?: number; completion_tokens?: number }
+      }
+
+      if (chunk.usage) {
+        usage = {
+          inputTokens: chunk.usage.prompt_tokens ?? 0,
+          outputTokens: chunk.usage.completion_tokens ?? 0,
+        }
+      }
+
+      const choice = chunk.choices?.[0]
+      if (!choice) continue
+      if (choice.finish_reason) finishReason = choice.finish_reason
+
+      const delta = choice.delta
+      if (!delta) continue
+
+      if (delta.reasoning_content) {
+        thinkingText += delta.reasoning_content
+        yield { type: 'thinking_delta', text: delta.reasoning_content }
+      }
+      if (delta.content) {
+        answerText += delta.content
+        yield { type: 'text_delta', text: delta.content }
+      }
+      for (const tc of delta.tool_calls ?? []) {
+        const idx = tc.index ?? 0
+        const existing = toolCalls.get(idx) ?? { id: '', name: '', args: '' }
+        if (tc.id) existing.id = tc.id
+        if (tc.function?.name) existing.name += tc.function.name
+        if (tc.function?.arguments) existing.args += tc.function.arguments
+        toolCalls.set(idx, existing)
+      }
+    }
+
+    const content: ContentBlock[] = []
+    if (thinkingText) content.push({ type: 'thinking', thinking: thinkingText })
+    if (answerText) content.push({ type: 'text', text: answerText })
+    for (const [, tc] of [...toolCalls.entries()].sort((a, b) => a[0] - b[0])) {
+      let parsedInput: Record<string, unknown> = {}
+      try {
+        parsedInput = tc.args ? (JSON.parse(tc.args) as Record<string, unknown>) : {}
+      } catch {
+        parsedInput = { _raw: tc.args }
+      }
+      content.push({ type: 'tool_use', id: tc.id, name: tc.name, input: parsedInput })
+    }
+
+    yield {
+      type: 'done',
+      response: {
+        content,
+        stopReason: mapOpenAIFinishReason(finishReason, content),
+        ...(usage ? { usage } : {}),
+      },
+    }
+  }
+}
+
+function toOpenAIMessages(system: string, messages: readonly Message[]): OpenAIChatMessage[] {
+  const out: OpenAIChatMessage[] = []
+  if (system.trim()) {
+    out.push({ role: 'system', content: system })
+  }
+
+  for (const msg of messages) {
+    if (msg.role === 'assistant') {
+      const thinkings = msg.content.filter((b): b is ThinkingBlock => b.type === 'thinking').map(b => b.thinking)
+      const texts = msg.content.filter((b): b is { type: 'text'; text: string } => b.type === 'text').map(b => b.text)
+      const toolUses = msg.content.filter((b): b is ToolUseBlock => b.type === 'tool_use')
+      out.push({
+        role: 'assistant',
+        content: texts.length > 0 ? texts.join('\n') : null,
+        ...(thinkings.length > 0 ? { reasoning_content: thinkings.join('\n') } : {}),
+        ...(toolUses.length > 0
+          ? {
+              tool_calls: toolUses.map(tu => ({
+                id: tu.id,
+                type: 'function' as const,
+                function: { name: tu.name, arguments: JSON.stringify(tu.input) },
+              })),
+            }
+          : {}),
+      })
+      continue
+    }
+
+    const toolResults = msg.content.filter((b): b is ToolResultBlock => b.type === 'tool_result')
+    for (const tr of toolResults) {
+      out.push({
+        role: 'tool',
+        tool_call_id: tr.toolUseId,
+        content: tr.content,
+      })
+    }
+
+    const userTexts = msg.content.filter((b): b is { type: 'text'; text: string } => b.type === 'text').map(b => b.text)
+    if (userTexts.length > 0) {
+      out.push({ role: 'user', content: userTexts.join('\n') })
+    }
+  }
+
+  return out
+}
+
+function mapOpenAIFinishReason(reason: string | null | undefined, content: readonly ContentBlock[]): Response['stopReason'] {
+  if (reason === 'length') return 'max_tokens'
+  if (reason === 'tool_calls' || content.some(b => b.type === 'tool_use')) return 'tool_use'
+  return 'end_turn'
+}

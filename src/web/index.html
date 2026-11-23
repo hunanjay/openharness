@@ -1,0 +1,1024 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OpenHarness</title>
+  <style>
+    :root {
+      --bg: #ffffff;
+      --sidebar-bg: #f9f9f9;
+      --surface: #f4f4f4;
+      --border: #e5e5e5;
+      --text: #0d0d0d;
+      --text-secondary: #5d5d5d;
+      --accent: #0d0d0d;
+      --green: #10a37f;
+      --amber: #d97706;
+      --red: #dc2626;
+      --radius: 14px;
+      --font: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--font);
+      background: var(--bg);
+      color: var(--text);
+      display: flex;
+      height: 100vh;
+      overflow: hidden;
+      font-size: 14px;
+      line-height: 1.55;
+    }
+
+    /* Sidebar */
+    aside {
+      width: 272px;
+      background: var(--sidebar-bg);
+      border-right: 1px solid var(--border);
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      overflow-y: auto;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-weight: 600;
+      font-size: 15px;
+      letter-spacing: -0.01em;
+    }
+    .badge {
+      font-size: 11px;
+      font-weight: 500;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--text-secondary);
+    }
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .field label {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-secondary);
+    }
+    select, input {
+      width: 100%;
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font);
+      font-size: 13px;
+      outline: none;
+    }
+    select:focus, input:focus { border-color: #999; }
+
+    .policy-box {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px;
+      background: var(--bg);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .policy-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+    }
+    .policy-row code {
+      font-family: var(--mono);
+      font-size: 12px;
+    }
+    .policy-row select {
+      width: 92px;
+      padding: 4px 6px;
+      font-size: 12px;
+    }
+
+    /* Main area */
+    main {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+    header {
+      height: 52px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 20px;
+    }
+    .header-title {
+      font-weight: 500;
+      font-size: 14px;
+      color: var(--text-secondary);
+    }
+    .btn-ghost {
+      background: transparent;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 5px 10px;
+      font-size: 12px;
+      cursor: pointer;
+      color: var(--text);
+    }
+    .btn-ghost:hover { background: var(--surface); }
+
+    .workspace-split {
+      flex: 1;
+      display: flex;
+      min-height: 0;
+    }
+
+    /* Chat */
+    .chat-wrap {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+    .messages {
+      flex: 1;
+      overflow-y: auto;
+      padding: 28px 20px;
+    }
+    .messages-inner {
+      max-width: 740px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+    .empty-state {
+      text-align: center;
+      margin-top: 12vh;
+      color: var(--text-secondary);
+    }
+    .empty-state h1 {
+      font-size: 24px;
+      font-weight: 600;
+      color: var(--text);
+      margin-bottom: 8px;
+      letter-spacing: -0.02em;
+    }
+
+    .msg-user-wrap {
+      align-self: flex-end;
+      max-width: 80%;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 4px;
+    }
+    .msg-user {
+      background: var(--surface);
+      padding: 10px 16px;
+      border-radius: 18px;
+      white-space: pre-wrap;
+    }
+    .msg-actions {
+      display: flex;
+      gap: 6px;
+      opacity: 0;
+      transition: opacity 0.12s ease;
+    }
+    .msg-user-wrap:hover .msg-actions,
+    .msg-assistant:hover .msg-actions {
+      opacity: 1;
+    }
+    .action-btn {
+      background: transparent;
+      border: 1px solid transparent;
+      border-radius: 6px;
+      padding: 2px 7px;
+      font-size: 11px;
+      color: var(--text-secondary);
+      cursor: pointer;
+    }
+    .action-btn:hover {
+      background: var(--surface);
+      border-color: var(--border);
+      color: var(--text);
+    }
+    .edit-box {
+      width: 100%;
+      min-width: 320px;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px;
+      background: var(--bg);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .edit-box textarea {
+      width: 100%;
+      min-height: 64px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px;
+    }
+    .msg-assistant {
+      align-self: stretch;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .assistant-text {
+      white-space: pre-wrap;
+    }
+
+    .card {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      background: #fafafa;
+      font-size: 13px;
+    }
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-weight: 500;
+      margin-bottom: 6px;
+    }
+    .pill {
+      font-size: 11px;
+      padding: 1px 7px;
+      border-radius: 999px;
+      font-weight: 500;
+    }
+    .pill-allow { background: #e6f7f2; color: var(--green); }
+    .pill-ask { background: #fef3c7; color: var(--amber); }
+    .pill-deny { background: #fee2e2; color: var(--red); }
+
+    pre {
+      margin: 6px 0 0;
+      padding: 8px 10px;
+      background: #fff;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-family: var(--mono);
+      font-size: 12px;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .approval-actions {
+      display: flex;
+      gap: 8px;
+      margin-top: 10px;
+    }
+    .btn-primary {
+      background: var(--accent);
+      color: #fff;
+      border: none;
+      border-radius: 999px;
+      padding: 6px 14px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .btn-primary:hover { opacity: 0.85; }
+    .btn-danger {
+      background: #fff;
+      color: var(--red);
+      border: 1px solid #fecaca;
+      border-radius: 999px;
+      padding: 6px 14px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+
+    details.thinking {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px 12px;
+      background: #fcfcfc;
+      color: var(--text-secondary);
+      font-size: 13px;
+    }
+    details.thinking summary {
+      cursor: pointer;
+      font-weight: 500;
+    }
+
+    /* Composer */
+    .composer-wrap {
+      padding: 12px 20px 20px;
+    }
+    .composer {
+      max-width: 740px;
+      margin: 0 auto;
+      border: 1px solid var(--border);
+      border-radius: 22px;
+      padding: 10px 14px;
+      display: flex;
+      align-items: flex-end;
+      gap: 10px;
+      background: var(--bg);
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.03);
+    }
+    textarea {
+      flex: 1;
+      border: none;
+      outline: none;
+      resize: none;
+      font-family: var(--font);
+      font-size: 14px;
+      line-height: 1.5;
+      max-height: 160px;
+      background: transparent;
+      color: var(--text);
+    }
+    .send-btn {
+      width: 34px;
+      height: 34px;
+      border-radius: 50%;
+      border: none;
+      background: var(--accent);
+      color: #fff;
+      display: grid;
+      place-items: center;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .send-btn:disabled { opacity: 0.35; cursor: default; }
+
+    /* Trace panel */
+    .trace-panel {
+      width: 320px;
+      border-left: 1px solid var(--border);
+      background: var(--sidebar-bg);
+      display: flex;
+      flex-direction: column;
+    }
+    .trace-panel.hidden { display: none; }
+    .trace-header {
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      font-weight: 600;
+      font-size: 12px;
+      color: var(--text-secondary);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .trace-list {
+      flex: 1;
+      overflow-y: auto;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-family: var(--mono);
+      font-size: 11px;
+    }
+    .trace-item {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 8px;
+    }
+    .trace-type {
+      font-weight: 600;
+      color: var(--text);
+    }
+  </style>
+</head>
+<body>
+  <aside>
+    <div class="brand">
+      <span>OpenHarness</span>
+      <span class="badge">v0.1</span>
+    </div>
+
+    <div class="field">
+      <label for="provider">Provider</label>
+      <select id="provider">
+        <option value="replay">Replay (No Key Demo)</option>
+        <option value="deepseek-native">DeepSeek Native (/v1/messages)</option>
+        <option value="deepseek">DeepSeek (OpenAI Compat)</option>
+        <option value="openai">OpenAI</option>
+        <option value="anthropic">Anthropic</option>
+        <option value="volcengine">Volcengine (Ark)</option>
+        <option value="qwen">Qwen (DashScope)</option>
+      </select>
+    </div>
+
+    <div class="field">
+      <label for="model">Model</label>
+      <input id="model" type="text" placeholder="Auto default" />
+    </div>
+
+    <div class="field">
+      <label for="apiKey">API Key (saved in app or .env)</label>
+      <div style="display:flex; gap:6px;">
+        <input id="apiKey" type="password" placeholder="Leave blank if saved" />
+        <button class="btn-ghost" id="save-key-btn" type="button" style="flex-shrink:0;">Save</button>
+      </div>
+      <div id="key-status-list" style="display:flex; flex-direction:column; gap:4px; margin-top:4px; font-size:11px; color:var(--text-secondary);"></div>
+    </div>
+
+    <div class="field">
+      <label>Tool Policy (HITL Verification)</label>
+      <div class="policy-box">
+        <div class="policy-row">
+          <code>write_file</code>
+          <select id="policy-write">
+            <option value="ask" selected>ask</option>
+            <option value="allow">allow</option>
+            <option value="deny">deny</option>
+          </select>
+        </div>
+        <div class="policy-row">
+          <code>read_file</code>
+          <select id="policy-read">
+            <option value="allow" selected>allow</option>
+            <option value="ask">ask</option>
+            <option value="deny">deny</option>
+          </select>
+        </div>
+      </div>
+    </div>
+
+    <button class="btn-ghost" id="clear-btn">New Session</button>
+
+    <div class="field" style="flex:1; min-height:0;">
+      <label>Sessions</label>
+      <div id="session-list" style="display:flex; flex-direction:column; gap:4px; overflow-y:auto;"></div>
+    </div>
+  </aside>
+
+  <main>
+    <header>
+      <span class="header-title" id="status-text">Ready</span>
+      <button class="btn-ghost" id="toggle-trace">Trace Inspector</button>
+    </header>
+
+    <div class="workspace-split">
+      <div class="chat-wrap">
+        <div class="messages" id="messages">
+          <div class="messages-inner" id="messages-inner">
+            <div class="empty-state" id="empty-state">
+              <h1>What can I help verify?</h1>
+              <p>Try <b>Replay (No Key Demo)</b> to test tool calls, HITL approvals, and trace events immediately.</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="composer-wrap">
+          <div class="composer">
+            <textarea id="input" rows="1" placeholder="Send a task to OpenHarness..."></textarea>
+            <button class="send-btn" id="send-btn" title="Send">↑</button>
+          </div>
+        </div>
+      </div>
+
+      <section class="trace-panel" id="trace-panel">
+        <div class="trace-header">EventBus Trace</div>
+        <div class="trace-list" id="trace-list"></div>
+      </section>
+    </div>
+  </main>
+
+  <script>
+    const providerEl = document.getElementById('provider')
+    const modelEl = document.getElementById('model')
+    const apiKeyEl = document.getElementById('apiKey')
+    const saveKeyBtn = document.getElementById('save-key-btn')
+    const keyStatusList = document.getElementById('key-status-list')
+    const policyWriteEl = document.getElementById('policy-write')
+    const policyReadEl = document.getElementById('policy-read')
+    const messagesInner = document.getElementById('messages-inner')
+    const emptyState = document.getElementById('empty-state')
+    const inputEl = document.getElementById('input')
+    const sendBtn = document.getElementById('send-btn')
+    const statusText = document.getElementById('status-text')
+    const traceList = document.getElementById('trace-list')
+    const tracePanel = document.getElementById('trace-panel')
+    const sessionListEl = document.getElementById('session-list')
+
+    let activeSessionId = localStorage.getItem('openharness.activeSessionId') || null
+
+    const defaultModels = {
+      replay: 'replay-script-v1',
+      'deepseek-native': 'deepseek-flash',
+      deepseek: 'deepseek-flash',
+      openai: 'gpt-4o-mini',
+      anthropic: 'claude-3-7-sonnet-latest',
+      volcengine: 'doubao-1-5-pro-32k-250115',
+      qwen: 'qwen-plus',
+    }
+
+    providerEl.addEventListener('change', () => {
+      modelEl.placeholder = defaultModels[providerEl.value] || ''
+    })
+    modelEl.placeholder = defaultModels[providerEl.value]
+
+    function credentialVendorOf(provider) {
+      if (provider === 'deepseek-native') return 'deepseek'
+      if (provider === 'replay') return null
+      return provider
+    }
+
+    async function refreshCredentials() {
+      const res = await fetch('/api/credentials')
+      const data = await res.json()
+      renderCredentials(data.credentials || [])
+    }
+
+    function renderCredentials(list) {
+      keyStatusList.innerHTML = ''
+      for (const item of list) {
+        const row = document.createElement('div')
+        row.style.cssText = 'display:flex; align-items:center; justify-content:space-between; gap:6px;'
+        const label = document.createElement('span')
+        if (item.source === 'saved') {
+          label.textContent = `${item.provider}: ${item.masked} (saved)`
+          label.style.color = 'var(--green)'
+        } else if (item.source === 'env') {
+          label.textContent = `${item.provider}: ${item.masked} (.env)`
+          label.style.color = 'var(--text)'
+        } else {
+          label.textContent = `${item.provider}: not set`
+        }
+        row.appendChild(label)
+
+        if (item.source === 'saved') {
+          const del = document.createElement('button')
+          del.textContent = '×'
+          del.title = `Remove saved ${item.provider} key`
+          del.style.cssText = 'border:none; background:transparent; cursor:pointer; color:var(--text-secondary); font-size:13px; padding:0 4px;'
+          del.onclick = async () => {
+            const r = await fetch('/api/credentials', {
+              method: 'DELETE',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ provider: item.provider }),
+            })
+            const d = await r.json()
+            renderCredentials(d.credentials || [])
+          }
+          row.appendChild(del)
+        }
+        keyStatusList.appendChild(row)
+      }
+    }
+
+    saveKeyBtn.addEventListener('click', async () => {
+      const vendor = credentialVendorOf(providerEl.value)
+      const apiKey = apiKeyEl.value.trim()
+      if (!vendor || !apiKey) return
+      const res = await fetch('/api/credentials', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider: vendor, apiKey }),
+      })
+      const data = await res.json()
+      apiKeyEl.value = ''
+      renderCredentials(data.credentials || [])
+    })
+
+    async function refreshSessions() {
+      const res = await fetch('/api/sessions')
+      const data = await res.json()
+      renderSessionList(data.sessions || [])
+    }
+
+    function renderSessionList(sessions) {
+      sessionListEl.innerHTML = ''
+      for (const s of sessions) {
+        const row = document.createElement('div')
+        const isActive = s.sessionId === activeSessionId
+        row.style.cssText = `display:flex; align-items:center; justify-content:space-between; gap:6px; padding:6px 8px; border-radius:8px; cursor:pointer; font-size:12px; background:${isActive ? 'var(--surface)' : 'transparent'}; font-weight:${isActive ? '600' : '400'};`
+
+        const title = document.createElement('span')
+        title.textContent = s.title || s.sessionId
+        title.style.cssText = 'overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1;'
+        title.onclick = () => loadSession(s.sessionId)
+        row.appendChild(title)
+
+        const del = document.createElement('button')
+        del.textContent = '×'
+        del.title = 'Delete session'
+        del.style.cssText = 'border:none; background:transparent; cursor:pointer; color:var(--text-secondary); font-size:13px; padding:0 4px;'
+        del.onclick = async (e) => {
+          e.stopPropagation()
+          const r = await fetch(`/api/sessions/${encodeURIComponent(s.sessionId)}`, { method: 'DELETE' })
+          const d = await r.json()
+          if (activeSessionId === s.sessionId) {
+            startNewSession()
+          }
+          renderSessionList(d.sessions || [])
+        }
+        row.appendChild(del)
+        sessionListEl.appendChild(row)
+      }
+    }
+
+    async function loadSession(sessionId) {
+      const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`)
+      if (!res.ok) {
+        activeSessionId = null
+        localStorage.removeItem('openharness.activeSessionId')
+        return
+      }
+      const { session } = await res.json()
+      activeSessionId = session.sessionId
+      localStorage.setItem('openharness.activeSessionId', activeSessionId)
+      renderStoredMessages(session.messages || [])
+      refreshSessions()
+    }
+
+    function copyText(text, btn) {
+      navigator.clipboard?.writeText(text)
+      const prev = btn.textContent
+      btn.textContent = 'Copied'
+      setTimeout(() => { btn.textContent = prev }, 1200)
+    }
+
+    function createUserMessageNode(text, userTurnIndex) {
+      const wrap = document.createElement('div')
+      wrap.className = 'msg-user-wrap'
+      wrap.dataset.userTurn = String(userTurnIndex)
+
+      const bubble = document.createElement('div')
+      bubble.className = 'msg-user'
+      bubble.textContent = text
+      wrap.appendChild(bubble)
+
+      const actions = document.createElement('div')
+      actions.className = 'msg-actions'
+
+      const copyBtn = document.createElement('button')
+      copyBtn.className = 'action-btn'
+      copyBtn.textContent = 'Copy'
+      copyBtn.onclick = () => copyText(text, copyBtn)
+
+      const editBtn = document.createElement('button')
+      editBtn.className = 'action-btn'
+      editBtn.textContent = 'Edit'
+      editBtn.onclick = () => {
+        if (sendBtn.disabled) return
+        const box = document.createElement('div')
+        box.className = 'edit-box'
+        const ta = document.createElement('textarea')
+        ta.value = text
+        const btns = document.createElement('div')
+        btns.style.cssText = 'display:flex; gap:8px; justify-content:flex-end;'
+        const cancelBtn = document.createElement('button')
+        cancelBtn.className = 'btn-ghost'
+        cancelBtn.textContent = 'Cancel'
+        cancelBtn.onclick = () => {
+          box.replaceWith(bubble)
+          actions.style.display = 'flex'
+        }
+        const saveBtn = document.createElement('button')
+        saveBtn.className = 'btn-primary'
+        saveBtn.textContent = 'Save & Submit'
+        saveBtn.onclick = () => {
+          const nextText = ta.value.trim()
+          if (!nextText) return
+          sendTask({ task: nextText, rewindToUserTurn: userTurnIndex })
+        }
+        btns.appendChild(cancelBtn)
+        btns.appendChild(saveBtn)
+        box.appendChild(ta)
+        box.appendChild(btns)
+        actions.style.display = 'none'
+        bubble.replaceWith(box)
+        ta.focus()
+      }
+
+      actions.appendChild(copyBtn)
+      actions.appendChild(editBtn)
+      wrap.appendChild(actions)
+      return wrap
+    }
+
+    function attachAssistantActions(assistantDiv, userTurnIndex, userText) {
+      const existing = assistantDiv.querySelector('.msg-actions')
+      if (existing) existing.remove()
+
+      const actions = document.createElement('div')
+      actions.className = 'msg-actions'
+
+      const copyBtn = document.createElement('button')
+      copyBtn.className = 'action-btn'
+      copyBtn.textContent = 'Copy'
+      copyBtn.onclick = () => {
+        const texts = [...assistantDiv.querySelectorAll('.assistant-text')].map(el => el.textContent).join('\n')
+        copyText(texts, copyBtn)
+      }
+
+      const retryBtn = document.createElement('button')
+      retryBtn.className = 'action-btn'
+      retryBtn.textContent = 'Retry'
+      retryBtn.onclick = () => {
+        if (sendBtn.disabled) return
+        sendTask({ task: userText, rewindToUserTurn: userTurnIndex })
+      }
+
+      actions.appendChild(copyBtn)
+      actions.appendChild(retryBtn)
+      assistantDiv.appendChild(actions)
+    }
+
+    function renderStoredMessages(messages) {
+      messagesInner.innerHTML = ''
+      if (messages.length === 0) {
+        messagesInner.appendChild(emptyState)
+        emptyState.style.display = 'block'
+        return
+      }
+      emptyState.style.display = 'none'
+      let userTurnIndex = -1
+      let lastUserText = ''
+      let activeAssistantDiv = null
+
+      for (const msg of messages) {
+        if (msg.role === 'user') {
+          const textBlocks = (msg.content || []).filter(b => b.type === 'text')
+          const toolResults = (msg.content || []).filter(b => b.type === 'tool_result')
+          if (textBlocks.length > 0) {
+            if (activeAssistantDiv) {
+              attachAssistantActions(activeAssistantDiv, userTurnIndex, lastUserText)
+              activeAssistantDiv = null
+            }
+            userTurnIndex++
+            lastUserText = textBlocks.map(b => b.text).join('\n')
+            messagesInner.appendChild(createUserMessageNode(lastUserText, userTurnIndex))
+          }
+          if (toolResults.length > 0) {
+            if (!activeAssistantDiv) {
+              activeAssistantDiv = document.createElement('div')
+              activeAssistantDiv.className = 'msg-assistant'
+              messagesInner.appendChild(activeAssistantDiv)
+            }
+            for (const tr of toolResults) {
+              const card = document.createElement('div')
+              card.className = 'card'
+              card.innerHTML = `
+                <div class="card-header">
+                  <span>Tool Result</span>
+                  <span class="pill ${tr.isError ? 'pill-deny' : 'pill-allow'}">${tr.isError ? 'error' : 'ok'}</span>
+                </div>
+                <pre>${escapeHtml(tr.content)}</pre>
+              `
+              activeAssistantDiv.appendChild(card)
+            }
+          }
+        } else if (msg.role === 'assistant') {
+          if (!activeAssistantDiv) {
+            activeAssistantDiv = document.createElement('div')
+            activeAssistantDiv.className = 'msg-assistant'
+            messagesInner.appendChild(activeAssistantDiv)
+          }
+          for (const block of msg.content || []) {
+            if (block.type === 'thinking') {
+              const det = document.createElement('details')
+              det.className = 'thinking'
+              det.innerHTML = `<summary>Thinking</summary><pre>${escapeHtml(block.thinking)}</pre>`
+              activeAssistantDiv.appendChild(det)
+            } else if (block.type === 'text') {
+              const div = document.createElement('div')
+              div.className = 'assistant-text'
+              div.textContent = block.text
+              activeAssistantDiv.appendChild(div)
+            }
+          }
+        }
+      }
+      if (activeAssistantDiv) {
+        attachAssistantActions(activeAssistantDiv, userTurnIndex, lastUserText)
+      }
+    }
+
+    function startNewSession() {
+      activeSessionId = null
+      localStorage.removeItem('openharness.activeSessionId')
+      messagesInner.innerHTML = ''
+      messagesInner.appendChild(emptyState)
+      emptyState.style.display = 'block'
+      traceList.innerHTML = ''
+      statusText.textContent = 'Ready'
+      refreshSessions()
+    }
+
+    refreshCredentials()
+    if (activeSessionId) {
+      loadSession(activeSessionId)
+    } else {
+      refreshSessions()
+    }
+
+    document.getElementById('toggle-trace').addEventListener('click', () => {
+      tracePanel.classList.toggle('hidden')
+    })
+
+    document.getElementById('clear-btn').addEventListener('click', startNewSession)
+
+    inputEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault()
+        sendTask()
+      }
+    })
+    sendBtn.addEventListener('click', sendTask)
+
+    async function sendTask(override) {
+      const task = (override?.task ?? inputEl.value).trim()
+      if (!task) return
+      const rewindToUserTurn = override?.rewindToUserTurn
+      if (!override) inputEl.value = ''
+      emptyState.style.display = 'none'
+
+      if (rewindToUserTurn !== undefined) {
+        const target = messagesInner.querySelector(`[data-user-turn="${rewindToUserTurn}"]`)
+        if (target) {
+          while (target.nextSibling) target.nextSibling.remove()
+          target.remove()
+        }
+      }
+
+      const userTurnIndex = rewindToUserTurn ?? messagesInner.querySelectorAll('.msg-user-wrap').length
+      messagesInner.appendChild(createUserMessageNode(task, userTurnIndex))
+
+      const assistantDiv = document.createElement('div')
+      assistantDiv.className = 'msg-assistant'
+      messagesInner.appendChild(assistantDiv)
+
+      const runId = `run-${Date.now()}`
+      statusText.textContent = `Running (${providerEl.value})...`
+      sendBtn.disabled = true
+
+      try {
+        const res = await fetch('/api/run', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            runId,
+            ...(activeSessionId ? { sessionId: activeSessionId } : {}),
+            ...(rewindToUserTurn !== undefined ? { rewindToUserTurn } : {}),
+            task,
+            provider: providerEl.value,
+            model: modelEl.value,
+            apiKey: apiKeyEl.value,
+            policy: {
+              write_file: policyWriteEl.value,
+              read_file: policyReadEl.value,
+            },
+          }),
+        })
+
+        const reader = res.body.getReader()
+        const decoder = new TextDecoder()
+        let buffer = ''
+
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          buffer += decoder.decode(value, { stream: true })
+          const frames = buffer.split('\n\n')
+          buffer = frames.pop() || ''
+
+          for (const frame of frames) {
+            const lines = frame.split('\n')
+            let evType = 'message'
+            let dataStr = ''
+            for (const line of lines) {
+              if (line.startsWith('event: ')) evType = line.slice(7).trim()
+              if (line.startsWith('data: ')) dataStr += line.slice(6)
+            }
+            if (!dataStr) continue
+            handleSseEvent(evType, JSON.parse(dataStr), assistantDiv)
+          }
+        }
+      } catch (err) {
+        const errDiv = document.createElement('div')
+        errDiv.className = 'card'
+        errDiv.textContent = `Error: ${err.message}`
+        assistantDiv.appendChild(errDiv)
+      } finally {
+        attachAssistantActions(assistantDiv, userTurnIndex, task)
+        sendBtn.disabled = false
+        statusText.textContent = 'Ready'
+      }
+    }
+
+    function handleSseEvent(type, data, container) {
+      if (type === 'session') {
+        activeSessionId = data.sessionId
+        localStorage.setItem('openharness.activeSessionId', activeSessionId)
+        refreshSessions()
+        return
+      }
+
+      if (type === 'done') {
+        refreshSessions()
+        return
+      }
+
+      if (type === 'trace') {
+        const item = document.createElement('div')
+        item.className = 'trace-item'
+        item.innerHTML = `<div class="trace-type">${data.type}</div><div>${escapeHtml(JSON.stringify(data))}</div>`
+        traceList.appendChild(item)
+        traceList.scrollTop = traceList.scrollHeight
+        return
+      }
+
+      if (type === 'thinking') {
+        const det = document.createElement('details')
+        det.className = 'thinking'
+        det.innerHTML = `<summary>Thinking</summary><pre>${escapeHtml(data.text)}</pre>`
+        container.appendChild(det)
+        return
+      }
+
+      if (type === 'approval_request') {
+        const card = document.createElement('div')
+        card.className = 'card'
+        card.innerHTML = `
+          <div class="card-header">
+            <span>HITL Approval: <code>${escapeHtml(data.call.name)}</code></span>
+            <span class="pill pill-ask">ask</span>
+          </div>
+          <pre>${escapeHtml(JSON.stringify(data.call.input, null, 2))}</pre>
+          <div class="approval-actions">
+            <button class="btn-primary">Approve</button>
+            <button class="btn-danger">Reject</button>
+          </div>
+        `
+        const [approveBtn, rejectBtn] = card.querySelectorAll('button')
+        const respond = async (approved) => {
+          approveBtn.disabled = true
+          rejectBtn.disabled = true
+          await fetch('/api/approve', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ approvalId: data.approvalId, approved }),
+          })
+          card.querySelector('.pill').textContent = approved ? 'approved' : 'rejected'
+        }
+        approveBtn.onclick = () => respond(true)
+        rejectBtn.onclick = () => respond(false)
+        container.appendChild(card)
+        return
+      }
+
+      if (type === 'tool_end') {
+        const card = document.createElement('div')
+        card.className = 'card'
+        card.innerHTML = `
+          <div class="card-header">
+            <span>Tool: <code>${escapeHtml(data.name)}</code></span>
+            <span class="pill ${data.isError ? 'pill-deny' : 'pill-allow'}">${data.isError ? 'error' : 'ok'}</span>
+          </div>
+          <pre>${escapeHtml(data.content)}</pre>
+        `
+        container.appendChild(card)
+        return
+      }
+
+      if (type === 'assistant_text') {
+        const div = document.createElement('div')
+        div.className = 'assistant-text'
+        div.textContent = data.text
+        container.appendChild(div)
+        return
+      }
+
+      if (type === 'error') {
+        const card = document.createElement('div')
+        card.className = 'card'
+        card.innerHTML = `<span class="pill pill-deny">error</span> ${escapeHtml(data.message)}`
+        container.appendChild(card)
+      }
+    }
+
+    function escapeHtml(str) {
+      return String(str).replace(/[&<>"']/g, s => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[s]))
+    }
+  </script>
+</body>
+</html>

@@ -1,0 +1,393 @@
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { EventBus, type HarnessEvent } from '../core/events.js'
+import { run } from '../core/loop.js'
+import type { LLMProvider } from '../providers/base.js'
+import { AnthropicProvider } from '../providers/anthropic.js'
+import { DeepSeekProvider } from '../providers/deepseek.js'
+import { OpenAICompatibleProvider } from '../providers/openai.js'
+import { ReplayProvider } from '../providers/replay.js'
+import { RulePolicy, type PolicyVerdict } from '../safety/permissions.js'
+import { CredentialStore, type ProviderCredentialKey } from '../state/credentials.js'
+import { deleteSession, listSessions, rewindMessagesToUserTurn, sanitizeSessionId, SessionStore } from '../state/session.js'
+import { appendTrace, deleteTraces, listTraces } from '../state/traces.js'
+import { ToolRegistry } from '../tools/base.js'
+import { readFileTool, writeFileTool } from '../tools/fs.js'
+
+const __dirname = dirname(fileURLToPath(import.meta.url))
+const workspaceDir = mkdtempSync(join(tmpdir(), 'openharness-web-'))
+
+function loadDotEnv(filePath: string): void {
+  if (!existsSync(filePath)) return
+  const raw = readFileSync(filePath, 'utf8')
+  for (const line of raw.split('\n')) {
+    const trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    const eq = trimmed.indexOf('=')
+    if (eq <= 0) continue
+    const key = trimmed.slice(0, eq).trim()
+    let val = trimmed.slice(eq + 1).trim()
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1)
+    }
+    if (process.env[key] === undefined) {
+      process.env[key] = val
+    }
+  }
+}
+
+loadDotEnv(join(process.cwd(), '.env'))
+
+const credentialStore = new CredentialStore(join(process.cwd(), '.openharness', 'credentials.json'))
+const sessionsDir = join(process.cwd(), '.openharness', 'sessions')
+const tracesDir = join(process.cwd(), '.openharness', 'traces')
+
+interface PendingApproval {
+  readonly resolve: (approved: boolean) => void
+}
+
+const pendingApprovals = new Map<string, PendingApproval>()
+const activeRuns = new Map<string, AbortController>()
+
+interface RunPayload {
+  readonly runId: string
+  readonly sessionId?: string
+  readonly rewindToUserTurn?: number
+  readonly task: string
+  readonly provider: 'replay' | 'deepseek-native' | 'deepseek' | 'openai' | 'anthropic' | 'volcengine' | 'qwen'
+  readonly model?: string
+  readonly apiKey?: string
+  readonly baseUrl?: string
+  readonly thinking?: boolean
+  readonly policy?: {
+    readonly read_file?: PolicyVerdict
+    readonly write_file?: PolicyVerdict
+  }
+}
+
+function buildProvider(payload: RunPayload): LLMProvider {
+  const apiKey = payload.apiKey?.trim() || ''
+  const model = payload.model?.trim() || ''
+
+  switch (payload.provider) {
+    case 'replay':
+      return new ReplayProvider([
+        {
+          stopReason: 'tool_use',
+          content: [
+            { type: 'thinking', thinking: 'I will write a verification file first using write_file (which triggers HITL ask if configured), then read it back.' },
+            { type: 'tool_use', id: 'call_1', name: 'write_file', input: { path: 'demo.txt', content: `Verified via OpenHarness at ${new Date().toISOString()}` } },
+          ],
+        },
+        {
+          stopReason: 'tool_use',
+          content: [
+            { type: 'tool_use', id: 'call_2', name: 'read_file', input: { path: 'demo.txt' } },
+          ],
+        },
+        {
+          stopReason: 'end_turn',
+          content: [
+            {
+              type: 'text',
+              text: `Harness verification complete.\n\n- Workspace: \`${workspaceDir}\`\n- Checked policy enforcement, tool execution, and event trace logging.`,
+            },
+          ],
+        },
+      ])
+    case 'deepseek-native': {
+      const resolvedKey = credentialStore.resolve('deepseek', apiKey)
+      if (!resolvedKey) throw new Error('Missing API key for deepseek-native. Save it in the sidebar or set DEEPSEEK_API_KEY.')
+      return new DeepSeekProvider({
+        apiKey: resolvedKey,
+        model: model || 'deepseek-flash',
+        ...(payload.baseUrl ? { baseUrl: payload.baseUrl } : {}),
+        ...(payload.thinking !== undefined ? { thinking: payload.thinking } : { thinking: true }),
+      })
+    }
+    case 'anthropic': {
+      const resolvedKey = credentialStore.resolve('anthropic', apiKey)
+      if (!resolvedKey) throw new Error('Missing API key for anthropic. Save it in the sidebar or set ANTHROPIC_API_KEY.')
+      return new AnthropicProvider({
+        apiKey: resolvedKey,
+        model: model || 'claude-3-7-sonnet-latest',
+        ...(payload.baseUrl ? { baseUrl: payload.baseUrl } : {}),
+      })
+    }
+    case 'deepseek':
+    case 'openai':
+    case 'volcengine':
+    case 'qwen': {
+      const resolvedKey = credentialStore.resolve(payload.provider, apiKey)
+      if (!resolvedKey) throw new Error(`Missing API key for ${payload.provider}. Save it in the sidebar or set it in .env.`)
+      const defaultModels: Record<typeof payload.provider, string> = {
+        deepseek: 'deepseek-flash',
+        openai: 'gpt-4o-mini',
+        volcengine: 'doubao-1-5-pro-32k-250115',
+        qwen: 'qwen-plus',
+      }
+      return new OpenAICompatibleProvider({
+        vendor: payload.provider,
+        apiKey: resolvedKey,
+        model: model || defaultModels[payload.provider],
+        ...(payload.provider === 'deepseek' && payload.thinking !== undefined ? { thinking: payload.thinking } : {}),
+        ...(payload.baseUrl ? { baseUrl: payload.baseUrl } : {}),
+      })
+    }
+  }
+}
+
+function sendSse(res: ServerResponse, event: string, data: unknown): void {
+  res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
+}
+
+async function readJsonBody<T>(req: IncomingMessage): Promise<T> {
+  const chunks: Buffer[] = []
+  for await (const chunk of req) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+  }
+  return JSON.parse(Buffer.concat(chunks).toString('utf8')) as T
+}
+
+function loadAsset(urlPath: string): { content: Buffer; contentType: string } | undefined {
+  const distDir = join(process.cwd(), 'web', 'dist')
+  const relPath = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '')
+  const candidate = join(distDir, relPath)
+  if (existsSync(candidate)) {
+    const ext = candidate.split('.').pop() ?? ''
+    const mime: Record<string, string> = {
+      html: 'text/html; charset=utf-8',
+      js: 'application/javascript; charset=utf-8',
+      css: 'text/css; charset=utf-8',
+      svg: 'image/svg+xml',
+      png: 'image/png',
+      json: 'application/json',
+    }
+    return { content: readFileSync(candidate), contentType: mime[ext] ?? 'application/octet-stream' }
+  }
+  const hasExtension = /\.[a-zA-Z0-9]+$/.test(urlPath)
+  if (!hasExtension) {
+    const distIndex = join(distDir, 'index.html')
+    if (existsSync(distIndex)) {
+      return { content: readFileSync(distIndex), contentType: 'text/html; charset=utf-8' }
+    }
+    const localPath = join(__dirname, 'index.html')
+    const fallback = existsSync(localPath) ? localPath : join(process.cwd(), 'src', 'web', 'index.html')
+    return { content: readFileSync(fallback), contentType: 'text/html; charset=utf-8' }
+  }
+  return undefined
+}
+
+export function createHarnessServer() {
+  return createServer(async (req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+
+    if (req.method === 'GET' && !url.pathname.startsWith('/api/')) {
+      const asset = loadAsset(url.pathname)
+      if (asset) {
+        res.writeHead(200, { 'Content-Type': asset.contentType })
+        res.end(asset.content)
+        return
+      }
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/credentials') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ credentials: credentialStore.listStatus() }))
+      return
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/credentials') {
+      const body = await readJsonBody<{ provider: ProviderCredentialKey; apiKey: string }>(req)
+      credentialStore.set(body.provider, body.apiKey)
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ credentials: credentialStore.listStatus() }))
+      return
+    }
+
+    if (req.method === 'DELETE' && url.pathname === '/api/credentials') {
+      const body = await readJsonBody<{ provider: ProviderCredentialKey }>(req)
+      credentialStore.delete(body.provider)
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ credentials: credentialStore.listStatus() }))
+      return
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/traces') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ traces: listTraces(tracesDir) }))
+      return
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/sessions') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ sessions: listSessions(sessionsDir) }))
+      return
+    }
+
+    if (url.pathname.startsWith('/api/sessions/')) {
+      const rawId = decodeURIComponent(url.pathname.slice('/api/sessions/'.length))
+      try {
+        const sessionId = sanitizeSessionId(rawId)
+        if (req.method === 'GET') {
+          const snap = new SessionStore(join(sessionsDir, `${sessionId}.json`)).load()
+          if (!snap) {
+            res.writeHead(404, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ error: 'Session not found' }))
+            return
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ session: snap }))
+          return
+        }
+        if (req.method === 'DELETE') {
+          const deleted = deleteSession(sessionsDir, sessionId)
+          if (deleted) deleteTraces(tracesDir, sessionId)
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ deleted, sessions: listSessions(sessionsDir) }))
+          return
+        }
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Invalid sessionId' }))
+        return
+      }
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/approve') {
+      const body = await readJsonBody<{ approvalId: string; approved: boolean }>(req)
+      const pending = pendingApprovals.get(body.approvalId)
+      if (!pending) {
+        res.writeHead(404, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Approval not found' }))
+        return
+      }
+      pendingApprovals.delete(body.approvalId)
+      pending.resolve(body.approved)
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: true }))
+      return
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/abort') {
+      const body = await readJsonBody<{ runId: string }>(req)
+      activeRuns.get(body.runId)?.abort(new Error('Aborted by user'))
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: true }))
+      return
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/run') {
+      const payload = await readJsonBody<RunPayload>(req)
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache',
+        Connection: 'keep-alive',
+      })
+
+      const controller = new AbortController()
+      activeRuns.set(payload.runId, controller)
+
+      const sessionId = payload.sessionId ? sanitizeSessionId(payload.sessionId) : `s-${Date.now()}`
+      const sessionStore = new SessionStore(join(sessionsDir, `${sessionId}.json`))
+      if (payload.rewindToUserTurn !== undefined) {
+        const existing = sessionStore.load()
+        if (existing) {
+          sessionStore.save(sessionId, rewindMessagesToUserTurn(existing.messages, payload.rewindToUserTurn), existing.title)
+        }
+      }
+      sendSse(res, 'session', { sessionId })
+
+      const events = new EventBus()
+      const unsub = events.on((ev: HarnessEvent) => {
+        const trace = { ...ev, sessionId, runId: payload.runId, provider: payload.provider, model: payload.model?.trim() || '' }
+        appendTrace(tracesDir, trace)
+        sendSse(res, 'trace', trace)
+      })
+
+      const allow: string[] = []
+      const deny: string[] = []
+      for (const [tool, verdict] of Object.entries(payload.policy ?? {})) {
+        if (verdict === 'allow') allow.push(tool)
+        if (verdict === 'deny') deny.push(tool)
+      }
+
+      const tools = new ToolRegistry().register(readFileTool).register(writeFileTool)
+      const policy = new RulePolicy({ allow, deny, defaultVerdict: 'ask' })
+
+      try {
+        const provider = buildProvider(payload)
+        const result = await run({
+          task: payload.task,
+          provider,
+          tools,
+          policy,
+          cwd: workspaceDir,
+          events,
+          session: { id: sessionId, store: sessionStore },
+          signal: controller.signal,
+          hooks: {
+            preTool(call) {
+              sendSse(res, 'tool_start', { id: call.id, name: call.name, input: call.input })
+            },
+            postTool(call, toolRes) {
+              sendSse(res, 'tool_end', { id: call.id, name: call.name, content: toolRes.content, isError: Boolean(toolRes.isError) })
+            },
+          },
+          ui: {
+            confirm(call) {
+              const approvalId = `${payload.runId}-${call.id}-${Date.now()}`
+              sendSse(res, 'approval_request', { approvalId, call })
+              return new Promise<boolean>(resolve => {
+                pendingApprovals.set(approvalId, { resolve })
+                controller.signal.addEventListener(
+                  'abort',
+                  () => {
+                    pendingApprovals.delete(approvalId)
+                    resolve(false)
+                  },
+                  { once: true },
+                )
+              })
+            },
+            onText(text) {
+              sendSse(res, 'assistant_text', { text })
+            },
+            onTextDelta(delta) {
+              sendSse(res, 'assistant_delta', { text: delta })
+            },
+            onThinkingDelta(delta) {
+              sendSse(res, 'thinking_delta', { text: delta })
+            },
+          },
+        })
+
+        sendSse(res, 'done', { reason: result.reason, turns: result.turns })
+      } catch (error: unknown) {
+        const message = error instanceof Error ? error.message : String(error)
+        sendSse(res, 'error', { message })
+      } finally {
+        unsub()
+        activeRuns.delete(payload.runId)
+        res.end()
+      }
+      return
+    }
+
+    res.writeHead(404, { 'Content-Type': 'text/plain' })
+    res.end('Not Found')
+  })
+}
+
+const isMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]
+if (isMain) {
+  const port = Number(process.env['PORT'] ?? 3090)
+  const server = createHarnessServer()
+  server.listen(port, '127.0.0.1', () => {
+    console.log(`OpenHarness Web UI running at http://127.0.0.1:${port}`)
+    console.log(`Sandbox workspace: ${workspaceDir}`)
+  })
+}
