@@ -77,6 +77,12 @@ export async function run(options: RunOptions): Promise<RunResult> {
     events.emit({ type: 'turn/start', turn, timestamp: Date.now() })
 
     const system = buildSystemPrompt({ cwd, ...options.system })
+    const beforeCount = messages.length
+    const compacted = await maybeCompact(messages, options.provider, system, options.compaction, signal)
+    if (compacted.length !== messages.length || compacted.some((message, index) => message !== messages[index])) {
+      events.emit({ type: 'context/compact', turn, beforeCount, afterCount: compacted.length, messages: compacted, timestamp: Date.now() })
+      messages = compacted
+    }
     const { response: resp, streamed } = await runProvider(
       options.provider,
       system,
@@ -152,18 +158,6 @@ export async function run(options: RunOptions): Promise<RunResult> {
 
     messages.push({ role: 'user', content: results })
 
-    const beforeCount = messages.length
-    messages = maybeCompact(messages, options.compaction)
-    if (messages.length < beforeCount) {
-      events.emit({
-        type: 'context/compact',
-        turn,
-        beforeCount,
-        afterCount: messages.length,
-        messages: [...messages],
-        timestamp: Date.now(),
-      })
-    }
 
   }
 

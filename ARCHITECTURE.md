@@ -6,4 +6,4 @@ Each session has one append-only JSONL log under `.openharness/sessions/`. The l
 
 The core loop writes session events before notifying other listeners. The web server streams those events to the browser and reads the trace list from the same logs. Session deletion removes its log. Credentials remain separate.
 
-This is a local, single-process implementation. It does not yet serialize concurrent runs for the same session, recover partial log writes automatically, or provide transactional guarantees for external tool side effects. Context compaction currently preserves only a minimal summary.
+This is a local, single-process implementation. It does not yet serialize concurrent runs for the same session, recover partial log writes automatically, or provide transactional guarantees for external tool side effects. Context compaction uses the configured provider to summarize a tool-balanced prefix and persists the resulting checkpoint. Token pressure is estimated only when a caller configures a threshold.
