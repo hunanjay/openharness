@@ -5,6 +5,7 @@ import { expect, it } from 'vitest'
 import { PathSandbox } from '../src/safety/sandbox.js'
 import { ToolRegistry } from '../src/tools/base.js'
 import { createBashTool, createEditTool, createLocalWorkspace, createPiTools, createReadTool, createWriteTool, readFileTool, writeFileTool } from '../src/tools/fs.js'
+import { McpGatewayClient } from '../src/tools/mcp.js'
 
 it('validates tool arguments against the declared schema before execution', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'tools-'))
@@ -135,4 +136,52 @@ it('preserves CRLF line endings when editing CRLF files and terminates bash on t
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+it('bridges tools from an oh-mcp gateway into ToolRegistry with schema validation', async () => {
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = String(input)
+    if (url.endsWith('/api/tools')) {
+      return new Response(
+        JSON.stringify({
+          tools: [
+            {
+              name: 'github__get_issue',
+              description: '[github] Get an issue by number',
+              inputSchema: {
+                type: 'object',
+                properties: { issueNumber: { type: 'integer' } },
+                required: ['issueNumber'],
+                additionalProperties: false,
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )
+    }
+    if (url.endsWith('/api/tools/call')) {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { name: string; arguments: { issueNumber: number } }
+      return new Response(
+        JSON.stringify({ content: `Issue #${body.arguments.issueNumber}: Open` }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )
+    }
+    return new Response('Not Found', { status: 404 })
+  }
+
+  const client = new McpGatewayClient({ baseUrl: 'http://127.0.0.1:4090', fetchImpl: mockFetch })
+  const registry = new ToolRegistry()
+  for (const tool of await client.listTools()) {
+    registry.register(tool)
+  }
+
+  const ctx = { signal: new AbortController().signal }
+  expect(await registry.run('github__get_issue', { issueNumber: 'bad' }, ctx)).toMatchObject({
+    isError: true,
+    content: expect.stringContaining('Invalid arguments'),
+  })
+  expect(await registry.run('github__get_issue', { issueNumber: 42 }, ctx)).toEqual({
+    content: 'Issue #42: Open',
+  })
 })
