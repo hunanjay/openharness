@@ -5,6 +5,17 @@ export interface SystemPromptContext {
   readonly cwd?: string
   readonly provider?: string
   readonly model?: string
+  readonly sessionId?: string
+}
+
+export interface RuntimeContextOptions {
+  readonly currentDatetime?: string
+  readonly timezone?: string
+  /** Optional locale string (or set `includeLocale: true` to use host locale). */
+  readonly locale?: string
+  readonly includeLocale?: boolean
+  /** Explicitly inject session_id only when the model needs to reference it. */
+  readonly sessionId?: string
 }
 
 export interface SystemPromptSection {
@@ -21,6 +32,18 @@ export interface SystemPromptOptions extends SystemPromptContext {
   readonly sections?: readonly SystemPromptSection[]
   readonly variables?: Readonly<Record<string, string>>
   readonly includeRuntimeContext?: boolean
+  /** Append structured `runtime_context` JSON at the end of the system prompt for better KV cache hit rate. */
+  readonly runtimeContext?: boolean | RuntimeContextOptions
+}
+
+export function formatLocalIsoDatetime(date: Date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const offsetMin = -date.getTimezoneOffset()
+  const sign = offsetMin >= 0 ? '+' : '-'
+  const absMin = Math.abs(offsetMin)
+  const hh = pad(Math.floor(absMin / 60))
+  const mm = pad(absMin % 60)
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}${sign}${hh}:${mm}`
 }
 
 /** Assemble a stable system prompt from ordered sections and optional project files. */
@@ -29,6 +52,7 @@ export function buildSystemPrompt(options: SystemPromptOptions = {}): string {
     ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
     ...(options.provider !== undefined ? { provider: options.provider } : {}),
     ...(options.model !== undefined ? { model: options.model } : {}),
+    ...(options.sessionId !== undefined ? { sessionId: options.sessionId } : {}),
   }
   const variables: Readonly<Record<string, string | undefined>> = { ...context, ...options.variables }
   const sections = [...(options.sections ?? [])]
@@ -58,6 +82,20 @@ export function buildSystemPrompt(options: SystemPromptOptions = {}): string {
         if (content) parts.push(`## Memory (${relPath})\n${content}`)
       }
     }
+  }
+  if (options.runtimeContext) {
+    const rcOpts = typeof options.runtimeContext === 'object' ? options.runtimeContext : {}
+    const resolved = Intl.DateTimeFormat().resolvedOptions()
+    const locale = rcOpts.locale ?? (rcOpts.includeLocale ? resolved.locale : undefined)
+    const runtimePayload = {
+      runtime_context: {
+        current_datetime: rcOpts.currentDatetime ?? formatLocalIsoDatetime(),
+        timezone: rcOpts.timezone ?? resolved.timeZone ?? 'UTC',
+        ...(locale ? { locale } : {}),
+        ...(rcOpts.sessionId ? { session_id: rcOpts.sessionId } : {}),
+      },
+    }
+    parts.push(JSON.stringify(runtimePayload, null, 2))
   }
   return parts.map(part => part.trim()).filter(Boolean).join('\n\n')
 }

@@ -17,11 +17,14 @@ import {
   type ToolUseBlock,
 } from './messages.js'
 
+export type RunMode = 'full_access' | 'ask_for_approve'
+
 export interface RunOptions {
   readonly task: string
   readonly provider: LLMProvider
   readonly tools: ToolRegistry
   readonly policy: Policy
+  readonly mode?: RunMode
   readonly cwd?: string
   readonly maxTurns?: number
   readonly system?: SystemPromptOptions
@@ -76,7 +79,13 @@ export async function run(options: RunOptions): Promise<RunResult> {
     turns = turn
     events.emit({ type: 'turn/start', turn, timestamp: Date.now() })
 
-    const system = buildSystemPrompt({ cwd, provider: options.provider.name, ...(options.session?.model ? { model: options.session.model } : {}), ...options.system })
+    const system = buildSystemPrompt({
+      cwd,
+      provider: options.provider.name,
+      ...(options.session?.model ? { model: options.session.model } : {}),
+      runtimeContext: true,
+      ...options.system,
+    })
     const beforeCount = messages.length
     let compacted: Message[]
     try {
@@ -144,7 +153,9 @@ export async function run(options: RunOptions): Promise<RunResult> {
     const results: ToolResultBlock[] = []
     for (const call of calls) {
       signal.throwIfAborted()
-      const verdict = await options.policy.check(call.name, call.input)
+      const verdict = options.mode === 'full_access'
+        ? 'allow'
+        : await options.policy.check(call.name, call.input)
       let confirmed: boolean | undefined
       if (verdict === 'ask') confirmed = await ui.confirm(call)
       events.emit({ type: 'tool/decision', turn, tool: call.name, verdict, ...(confirmed !== undefined ? { confirmed } : {}), timestamp: Date.now() })

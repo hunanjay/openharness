@@ -20,31 +20,40 @@
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
+  --color-caramel: var(--caramel);
+  --color-chestnut: var(--chestnut);
+  --color-latte: var(--latte);
+  --color-sand: var(--sand);
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
 }
 
 :root {
-  --background: #ffffff;
-  --foreground: #0d0d0d;
-  --card: #ffffff;
-  --card-foreground: #0d0d0d;
-  --popover: #ffffff;
-  --popover-foreground: #0d0d0d;
-  --primary: #0d0d0d;
-  --primary-foreground: #ffffff;
-  --secondary: #f4f4f4;
-  --secondary-foreground: #0d0d0d;
-  --muted: #f4f4f4;
-  --muted-foreground: #666666;
-  --accent: #f4f4f4;
-  --accent-foreground: #0d0d0d;
-  --destructive: #dc2626;
-  --destructive-foreground: #ffffff;
-  --border: #e5e5e5;
-  --input: #e5e5e5;
-  --ring: #0d0d0d;
+  /* 荷兰猪三花色（白・黑・棕） */
+  --background: rgb(253, 251, 247);          /* #FDFBF7 温润奶白 */
+  --foreground: rgb(28, 25, 23);             /* #1C1917 炭黑墨色 */
+  --card: rgb(255, 254, 251);                /* #FFFEFB 纯净奶白卡片 */
+  --card-foreground: rgb(28, 25, 23);        /* #1C1917 */
+  --popover: rgb(255, 254, 251);             /* #FFFEFB */
+  --popover-foreground: rgb(28, 25, 23);     /* #1C1917 */
+  --primary: rgb(41, 35, 31);                /* #29231F 深黑褐 */
+  --primary-foreground: rgb(253, 251, 247);  /* #FDFBF7 */
+  --secondary: rgb(246, 241, 233);           /* #F6F1E9 燕麦浅灰白 */
+  --secondary-foreground: rgb(28, 25, 23);   /* #1C1917 */
+  --muted: rgb(246, 241, 233);               /* #F6F1E9 */
+  --muted-foreground: rgb(115, 104, 95);     /* #73685F 暖灰褐 */
+  --accent: rgb(242, 229, 213);              /* #F2E5D5 浅驼奶茶 */
+  --accent-foreground: rgb(122, 68, 34);     /* #7A4422 深栗棕 */
+  --destructive: rgb(194, 65, 50);           /* 暖砖红 */
+  --destructive-foreground: rgb(253, 251, 247);
+  --border: rgb(228, 219, 206);              /* #E4DBCE 浅褐分割线 */
+  --input: rgb(228, 219, 206);               /* #E4DBCE */
+  --ring: rgb(180, 101, 46);                 /* #B4652E 焦糖琥珀棕 */
+  --caramel: rgb(180, 101, 46);              /* #B4652E 焦糖琥珀棕 */
+  --chestnut: rgb(122, 68, 34);              /* #7A4422 深栗棕 */
+  --latte: rgb(242, 229, 213);               /* #F2E5D5 浅驼奶茶 */
+  --sand: rgb(238, 231, 220);                /* #EEE7DC 暖砂微灰 */
   --radius: 0.625rem;
 }
 

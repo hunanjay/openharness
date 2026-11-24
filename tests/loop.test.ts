@@ -162,3 +162,37 @@ it('reports max_tokens without executing a truncated tool call', async () => {
   expect(executed).toBe(false)
   expect(events.history.at(-1)).toMatchObject({ type: 'run/end', reason: 'max_tokens' })
 })
+
+it('bypasses HITL confirmation when mode is full_access and enforces policy in ask_for_approve', async () => {
+  let confirmCalls = 0
+  const tools = new ToolRegistry().register({ name: 'act', description: '', inputSchema: {}, run: () => ({ content: 'done' }) })
+  const policy = new RulePolicy({ defaultVerdict: 'ask' })
+
+  const fullAccessRes = await run({
+    task: 'run without hitl',
+    provider: new ReplayProvider([
+      { stopReason: 'tool_use', content: [{ type: 'tool_use', id: '1', name: 'act', input: {} }] },
+      { stopReason: 'end_turn', content: [{ type: 'text', text: 'ok' }] },
+    ]),
+    tools,
+    policy,
+    mode: 'full_access',
+    ui: { confirm: () => { confirmCalls++; return false } },
+  })
+  expect(fullAccessRes.reason).toBe('completed')
+  expect(confirmCalls).toBe(0)
+
+  const askRes = await run({
+    task: 'run with hitl',
+    provider: new ReplayProvider([
+      { stopReason: 'tool_use', content: [{ type: 'tool_use', id: '1', name: 'act', input: {} }] },
+      { stopReason: 'end_turn', content: [{ type: 'text', text: 'denied' }] },
+    ]),
+    tools,
+    policy,
+    mode: 'ask_for_approve',
+    ui: { confirm: () => { confirmCalls++; return false } },
+  })
+  expect(askRes.reason).toBe('completed')
+  expect(confirmCalls).toBe(1)
+})

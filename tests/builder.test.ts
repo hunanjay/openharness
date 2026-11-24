@@ -42,4 +42,29 @@ describe('system prompt assembly', () => {
     expect(provider.calls.map(call => call.system)).toEqual([expect.stringContaining('Version 1'), expect.stringContaining('Version 2')])
     expect(events.history.filter(event => event.type === 'llm/response').map(event => event.type === 'llm/response' && event.input.system)).toEqual(provider.calls.map(call => call.system))
   })
+
+  it('appends runtime_context JSON at the very end without leaking session_id by default', () => {
+    const prompt = buildSystemPrompt({
+      basePrompt: 'Static prefix',
+      sections: [{ name: 'rules', order: 1, text: 'Follow rules.' }],
+      sessionId: 'session_123',
+      runtimeContext: {
+        currentDatetime: '2026-11-24T11:54:00+08:00',
+        timezone: 'Asia/Shanghai',
+      },
+    })
+    const expectedTail = JSON.stringify(
+      {
+        runtime_context: {
+          current_datetime: '2026-11-24T11:54:00+08:00',
+          timezone: 'Asia/Shanghai',
+        },
+      },
+      null,
+      2,
+    )
+    expect(prompt.startsWith('Static prefix\n\nFollow rules.')).toBe(true)
+    expect(prompt.endsWith(expectedTail)).toBe(true)
+    expect(prompt).not.toContain('session_123')
+  })
 })

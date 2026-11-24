@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { EventBus, type HarnessEvent } from '../core/events.js'
-import { run } from '../core/loop.js'
+import { run, type RunMode } from '../core/loop.js'
 import type { LLMProvider } from '../providers/base.js'
 import { AnthropicProvider } from '../providers/anthropic.js'
 import { DeepSeekProvider } from '../providers/deepseek.js'
@@ -16,7 +16,8 @@ import { CredentialStore, type ProviderCredentialKey } from '../state/credential
 import { rewindMessagesToUserTurn, sanitizeSessionId, type SessionPersistence } from '../state/session.js'
 import { SqliteSessionPersistence } from '../state/sqlite-session.js'
 import { ToolRegistry } from '../tools/base.js'
-import { createBashTool, createEditFileTool, createEditTool, createLocalWorkspace, createReadFileTool, createReadTool, createWriteFileTool, createWriteTool } from '../tools/fs.js'
+import { createBashTool, createEditFileTool, createEditTool, createLocalWorkspace, createPiTools, createReadFileTool, createReadTool, createWriteFileTool, createWriteTool } from '../tools/fs.js'
+import { McpGatewayClient, type McpExposureMode, type McpGatewayServerRegistration } from '../tools/mcp.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const workspaceDir = mkdtempSync(join(tmpdir(), 'openharness-web-'))
@@ -44,6 +45,7 @@ loadDotEnv(join(process.cwd(), '.env'))
 
 const credentialStore = new CredentialStore(join(process.cwd(), '.openharness', 'credentials.json'))
 const sessionsDir = join(process.cwd(), '.openharness', 'sessions')
+let mcpGatewayUrl = (process.env['MCP_GATEWAY_URL'] ?? 'http://127.0.0.1:4090').replace(/\/+$/, '')
 let defaultSessionDb: SqliteSessionPersistence | undefined
 function getDefaultSessionDb(): SqliteSessionPersistence {
   if (!defaultSessionDb) {
@@ -71,6 +73,7 @@ interface RunPayload {
   readonly apiKey?: string
   readonly baseUrl?: string
   readonly thinking?: boolean
+  readonly mode?: RunMode
   readonly policy?: {
     readonly read?: PolicyVerdict
     readonly write?: PolicyVerdict
@@ -79,6 +82,7 @@ interface RunPayload {
     readonly read_file?: PolicyVerdict
     readonly write_file?: PolicyVerdict
     readonly edit_file?: PolicyVerdict
+    readonly [toolName: string]: PolicyVerdict | undefined
   }
 }
 
@@ -213,7 +217,7 @@ export function createHarnessServer(sessionDb: SessionPersistence = getDefaultSe
       if ((origin && !allowedOrigins.includes(origin)) || req.headers['sec-fetch-site'] === 'cross-site') {
         res.writeHead(403); res.end('Forbidden'); return
       }
-      if (req.method === 'POST' || (req.method === 'DELETE' && url.pathname === '/api/credentials')) {
+      if (req.method === 'POST' || req.method === 'PATCH' || (req.method === 'DELETE' && url.pathname === '/api/credentials')) {
         if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] ?? '')) {
           res.writeHead(415); res.end('Expected application/json'); return
         }
@@ -249,6 +253,201 @@ export function createHarnessServer(sessionDb: SessionPersistence = getDefaultSe
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ credentials: credentialStore.listStatus() }))
       return
+    }
+
+    if (url.pathname.startsWith('/api/mcp')) {
+      const client = new McpGatewayClient({ baseUrl: mcpGatewayUrl })
+      const builtinTools = createPiTools(workspaceDir)
+      const builtinDescriptors = builtinTools.map(t => ({
+        name: t.name,
+        server: 'builtin',
+        originalName: t.name,
+        mode: 'eager' as const,
+        enabled: true,
+        policy: t.name === 'read' ? ('allow' as const) : ('ask' as const),
+        description: t.description,
+        inputSchema: t.inputSchema,
+        callCount: 0,
+        errorCount: 0,
+        avgLatencyMs: 1,
+      }))
+      const builtinServer = {
+        name: 'builtin',
+        transport: 'builtin' as const,
+        state: 'active' as const,
+        connected: true,
+        toolCount: builtinDescriptors.length,
+        mode: 'eager' as const,
+        builtin: true,
+        config: { workspace: workspaceDir },
+        requestCount: 0,
+        errorCount: 0,
+        avgLatencyMs: 1,
+      }
+
+      try {
+        if (req.method === 'GET' && url.pathname === '/api/mcp/status') {
+          try {
+            const cpRes = await fetch(`${mcpGatewayUrl}/api/control-plane`)
+            if (!cpRes.ok) throw new Error(`Gateway returned ${cpRes.status}`)
+            const cp = (await cpRes.json()) as {
+              startedAt?: number
+              servers?: unknown[]
+              activeTools?: unknown[]
+              catalogTools?: unknown[]
+              clients?: unknown[]
+              logs?: unknown[]
+              apiKeys?: unknown[]
+              policies?: Record<string, string>
+            }
+            res.writeHead(200, { 'Content-Type': 'application/json' })
+            res.end(
+              JSON.stringify({
+                gatewayUrl: mcpGatewayUrl,
+                online: true,
+                workspaceDir,
+                startedAt: cp.startedAt ?? Date.now(),
+                servers: [builtinServer, ...(cp.servers ?? [])],
+                activeTools: [...builtinDescriptors, ...(cp.activeTools ?? [])],
+                catalogTools: [...builtinDescriptors, ...(cp.catalogTools ?? [])],
+                clients: cp.clients ?? [],
+                logs: cp.logs ?? [],
+                apiKeys: cp.apiKeys ?? [],
+                policies: cp.policies ?? {},
+              }),
+            )
+          } catch (err) {
+            res.writeHead(200, { 'Content-Type': 'application/json' })
+            res.end(
+              JSON.stringify({
+                gatewayUrl: mcpGatewayUrl,
+                online: false,
+                workspaceDir,
+                error: err instanceof Error ? err.message : String(err),
+                servers: [builtinServer],
+                activeTools: [...builtinDescriptors],
+                catalogTools: [...builtinDescriptors],
+                clients: [],
+                logs: [],
+                apiKeys: [],
+                policies: {},
+              }),
+            )
+          }
+          return
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/mcp/keys') {
+          const body = await readJsonBody<{ name?: string }>(req)
+          const r = await fetch(`${mcpGatewayUrl}/api/keys`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          })
+          const data = await r.json()
+          res.writeHead(r.status, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify(data))
+          return
+        }
+
+        if (req.method === 'DELETE' && url.pathname.startsWith('/api/mcp/keys/')) {
+          const id = url.pathname.slice('/api/mcp/keys/'.length)
+          const r = await fetch(`${mcpGatewayUrl}/api/keys/${id}`, { method: 'DELETE' })
+          const data = await r.json()
+          res.writeHead(r.status, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify(data))
+          return
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/mcp/policies') {
+          const body = await readJsonBody<{ tool: string; policy: string }>(req)
+          const r = await fetch(`${mcpGatewayUrl}/api/policies`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          })
+          const data = await r.json()
+          res.writeHead(r.status, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify(data))
+          return
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/mcp/config') {
+          const body = await readJsonBody<{ gatewayUrl?: string }>(req)
+          if (body.gatewayUrl?.trim()) {
+            mcpGatewayUrl = body.gatewayUrl.trim().replace(/\/+$/, '')
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ gatewayUrl: mcpGatewayUrl }))
+          return
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/mcp/servers') {
+          const body = await readJsonBody<McpGatewayServerRegistration>(req)
+          const servers = await client.registerServer(body)
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ servers: [builtinServer, ...servers] }))
+          return
+        }
+
+        if (url.pathname.startsWith('/api/mcp/servers/')) {
+          const rest = url.pathname.slice('/api/mcp/servers/'.length).split('/')
+          const name = decodeURIComponent(rest[0] ?? '')
+          const action = rest[1]
+
+          if (req.method === 'POST' && action === 'connect') {
+            const servers = await client.connectServer(name)
+            res.writeHead(200, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ servers: [builtinServer, ...servers] }))
+            return
+          }
+          if (req.method === 'POST' && action === 'disconnect') {
+            const servers = await client.disconnectServer(name)
+            res.writeHead(200, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ servers: [builtinServer, ...servers] }))
+            return
+          }
+          if (req.method === 'PATCH' && !action) {
+            const patch = await readJsonBody<{ mode?: McpExposureMode; allowTools?: string[]; denyTools?: string[] }>(req)
+            const servers = await client.updateServer(name, patch)
+            res.writeHead(200, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ servers: [builtinServer, ...servers] }))
+            return
+          }
+          if (req.method === 'DELETE' && !action) {
+            const servers = await client.removeServer(name)
+            res.writeHead(200, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ servers: [builtinServer, ...servers] }))
+            return
+          }
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/mcp/tools/call') {
+          const body = await readJsonBody<{ name: string; arguments?: Record<string, unknown> }>(req)
+          const startedAt = performance.now()
+          const matchedBuiltin = builtinTools.find(t => t.name === body.name)
+          if (matchedBuiltin) {
+            const registry = new ToolRegistry()
+            for (const bt of builtinTools) registry.register(bt)
+            const result = await registry.run(
+              body.name,
+              body.arguments ?? {},
+              { signal: new AbortController().signal, cwd: workspaceDir },
+            )
+            res.writeHead(200, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ ...result, durationMs: Math.round(performance.now() - startedAt) }))
+            return
+          }
+          const result = await client.callTool(body.name, body.arguments ?? {})
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ...result, durationMs: Math.round(performance.now() - startedAt) }))
+          return
+        }
+      } catch (err) {
+        res.writeHead(502, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }))
+        return
+      }
     }
 
     if (req.method === 'GET' && url.pathname === '/api/traces') {
@@ -354,6 +553,7 @@ export function createHarnessServer(sessionDb: SessionPersistence = getDefaultSe
       const deny: string[] = []
       const rawPolicy = payload.policy ?? {}
       const resolvedPolicy: Record<string, PolicyVerdict | undefined> = {
+        ...rawPolicy,
         read: rawPolicy.read ?? rawPolicy.read_file,
         write: rawPolicy.write ?? rawPolicy.write_file,
         edit: rawPolicy.edit ?? rawPolicy.edit_file ?? rawPolicy.write ?? rawPolicy.write_file,
@@ -376,6 +576,15 @@ export function createHarnessServer(sessionDb: SessionPersistence = getDefaultSe
         .register(createReadFileTool(workspace))
         .register(createWriteFileTool(workspace))
         .register(createEditFileTool(workspace))
+
+      try {
+        const mcpClient = new McpGatewayClient({ baseUrl: mcpGatewayUrl })
+        for (const mcpTool of await mcpClient.listTools(controller.signal)) {
+          tools.register(mcpTool)
+        }
+      } catch {
+        // Proceed with built-in tools if oh-mcp gateway is offline.
+      }
       const policy = new RulePolicy({ allow, deny, defaultVerdict: 'ask' })
 
         const provider = buildProvider(payload)
@@ -384,6 +593,7 @@ export function createHarnessServer(sessionDb: SessionPersistence = getDefaultSe
           provider,
           tools,
           policy,
+          mode: payload.mode ?? 'ask_for_approve',
           cwd: workspaceDir,
           events,
           session: { id: sessionId, store: sessionStore, runId: payload.runId, model: payload.model?.trim() || '' },
