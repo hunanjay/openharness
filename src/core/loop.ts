@@ -27,6 +27,8 @@ export interface RunOptions {
   readonly mode?: RunMode
   readonly cwd?: string
   readonly maxTurns?: number
+  /** Maximum concurrent parallel tool calls per batch (default 10; 1 forces serial execution). */
+  readonly maxParallelToolCalls?: number
   readonly system?: SystemPromptOptions
   readonly compaction?: CompactionOptions
   readonly hooks?: HarnessHooks
@@ -150,38 +152,7 @@ export async function run(options: RunOptions): Promise<RunResult> {
       continue
     }
 
-    const results: ToolResultBlock[] = []
-    for (const call of calls) {
-      signal.throwIfAborted()
-      const verdict = options.mode === 'full_access'
-        ? 'allow'
-        : await options.policy.check(call.name, call.input)
-      let confirmed: boolean | undefined
-      if (verdict === 'ask') confirmed = await ui.confirm(call)
-      events.emit({ type: 'tool/decision', turn, tool: call.name, verdict, ...(confirmed !== undefined ? { confirmed } : {}), timestamp: Date.now() })
-
-      let result: ToolResult
-      let durationMs = 0
-      if (verdict === 'deny') {
-        result = { content: `denied by policy: ${call.name}`, isError: true }
-      } else if (verdict === 'ask' && !confirmed) {
-        result = { content: `rejected by user: ${call.name}`, isError: true }
-      } else {
-        signal.throwIfAborted()
-        const toolStartedAt = performance.now()
-        events.emit({ type: 'tool/start', turn, tool: call.name, callId: call.id, timestamp: Date.now() })
-        try {
-          result = await executeWithHooks(call, options, { signal, ...(options.cwd !== undefined ? { cwd: options.cwd } : {}) })
-          durationMs = performance.now() - toolStartedAt
-        } catch (error) {
-          events.emit({ type: 'tool/error', turn, tool: call.name, callId: call.id, durationMs: performance.now() - toolStartedAt, error: error instanceof Error ? error.message : String(error), timestamp: Date.now() })
-          throw error
-        }
-      }
-      events.emit({ type: 'tool/result', turn, tool: call.name, callId: call.id, input: call.input, output: result.content, isError: Boolean(result.isError), durationMs, timestamp: Date.now() })
-
-      results.push(toolResultBlock(call.id, result.content, Boolean(result.isError)))
-    }
+    const results = await executeToolBatch(calls, options, { signal, ...(options.cwd !== undefined ? { cwd: options.cwd } : {}) }, turn, events)
 
     messages.push({ role: 'user', content: results })
 
@@ -196,6 +167,120 @@ export async function run(options: RunOptions): Promise<RunResult> {
     }
     throw error
   } finally { unsubscribeSession?.() }
+}
+
+async function executeToolBatch(
+  calls: readonly ToolUseBlock[],
+  options: RunOptions,
+  ctx: { signal: AbortSignal; cwd?: string },
+  turn: number,
+  events: EventBus,
+): Promise<ToolResultBlock[]> {
+  const ui = options.ui ?? headlessUI
+  const maxParallel = Math.max(1, options.maxParallelToolCalls ?? 10)
+  const results: ToolResultBlock[] = []
+  let idx = 0
+
+  while (idx < calls.length) {
+    const isGroupParallel = maxParallel > 1 && options.tools.isParallel(calls[idx]!.name)
+    const group: ToolUseBlock[] = [calls[idx]!]
+    idx++
+    if (isGroupParallel) {
+      while (idx < calls.length && options.tools.isParallel(calls[idx]!.name)) {
+        group.push(calls[idx]!)
+        idx++
+      }
+    }
+
+    // 1. Policy & HITL approvals run in model order before dispatch.
+    const approvedCalls: Array<{
+      index: number
+      call: ToolUseBlock
+      immediate?: ToolResult
+    }> = []
+
+    for (let i = 0; i < group.length; i++) {
+      const call = group[i]!
+      ctx.signal.throwIfAborted()
+      const verdict = options.mode === 'full_access'
+        ? 'allow'
+        : await options.policy.check(call.name, call.input)
+      let confirmed: boolean | undefined
+      if (verdict === 'ask') confirmed = await ui.confirm(call)
+      events.emit({
+        type: 'tool/decision',
+        turn,
+        tool: call.name,
+        verdict,
+        ...(confirmed !== undefined ? { confirmed } : {}),
+        timestamp: Date.now(),
+      })
+
+      if (verdict === 'deny') {
+        approvedCalls.push({ index: i, call, immediate: { content: `denied by policy: ${call.name}`, isError: true } })
+      } else if (verdict === 'ask' && !confirmed) {
+        approvedCalls.push({ index: i, call, immediate: { content: `rejected by user: ${call.name}`, isError: true } })
+      } else {
+        approvedCalls.push({ index: i, call })
+      }
+    }
+
+    // 2. Execute approved calls in a bounded rolling pool, committing results in model order.
+    const outcomes: Array<{ result: ToolResult; durationMs: number; error?: unknown }> = new Array(group.length)
+    let cursor = 0
+    const runWorker = async () => {
+      while (cursor < approvedCalls.length) {
+        const item = approvedCalls[cursor++]!
+        if (item.immediate) {
+          outcomes[item.index] = { result: item.immediate, durationMs: 0 }
+          continue
+        }
+        ctx.signal.throwIfAborted()
+        const toolStartedAt = performance.now()
+        events.emit({ type: 'tool/start', turn, tool: item.call.name, callId: item.call.id, timestamp: Date.now() })
+        try {
+          const result = await executeWithHooks(item.call, options, ctx)
+          outcomes[item.index] = { result, durationMs: performance.now() - toolStartedAt }
+        } catch (error) {
+          const durationMs = performance.now() - toolStartedAt
+          events.emit({
+            type: 'tool/error',
+            turn,
+            tool: item.call.name,
+            callId: item.call.id,
+            durationMs,
+            error: error instanceof Error ? error.message : String(error),
+            timestamp: Date.now(),
+          })
+          outcomes[item.index] = { result: { content: '', isError: true }, durationMs, error }
+          throw error
+        }
+      }
+    }
+
+    const poolSize = isGroupParallel ? Math.min(maxParallel, approvedCalls.length) : 1
+    await Promise.all(Array.from({ length: poolSize }, () => runWorker()))
+
+    for (let i = 0; i < group.length; i++) {
+      const call = group[i]!
+      const outcome = outcomes[i]!
+      if (outcome.error !== undefined) throw outcome.error
+      events.emit({
+        type: 'tool/result',
+        turn,
+        tool: call.name,
+        callId: call.id,
+        input: call.input,
+        output: outcome.result.content,
+        isError: Boolean(outcome.result.isError),
+        durationMs: outcome.durationMs,
+        timestamp: Date.now(),
+      })
+      results.push(toolResultBlock(call.id, outcome.result.content, Boolean(outcome.result.isError)))
+    }
+  }
+
+  return results
 }
 
 async function executeWithHooks(

@@ -196,3 +196,77 @@ it('bypasses HITL confirmation when mode is full_access and enforces policy in a
   expect(askRes.reason).toBe('completed')
   expect(confirmCalls).toBe(1)
 })
+
+it('runs parallel tools concurrently in a bounded pool while committing results in model order behind exclusive barriers', async () => {
+  const timeline: string[] = []
+  const tools = new ToolRegistry()
+    .register({
+      name: 'p_slow',
+      description: 'slow parallel read',
+      inputSchema: {},
+      parallel: true,
+      async run() {
+        timeline.push('start:p_slow')
+        await new Promise(r => setTimeout(r, 30))
+        timeline.push('end:p_slow')
+        return { content: 'slow-res' }
+      },
+    })
+    .register({
+      name: 'p_fast',
+      description: 'fast parallel read',
+      inputSchema: {},
+      parallel: true,
+      async run() {
+        timeline.push('start:p_fast')
+        await new Promise(r => setTimeout(r, 5))
+        timeline.push('end:p_fast')
+        return { content: 'fast-res' }
+      },
+    })
+    .register({
+      name: 'exclusive_write',
+      description: 'exclusive write barrier',
+      inputSchema: {},
+      parallel: false,
+      async run() {
+        timeline.push('start:exclusive_write')
+        return { content: 'write-res' }
+      },
+    })
+
+  const provider = new ReplayProvider([
+    {
+      stopReason: 'tool_use',
+      content: [
+        { type: 'tool_use', id: 'c1', name: 'p_slow', input: {} },
+        { type: 'tool_use', id: 'c2', name: 'p_fast', input: {} },
+        { type: 'tool_use', id: 'c3', name: 'exclusive_write', input: {} },
+      ],
+    },
+    { stopReason: 'end_turn', content: [{ type: 'text', text: 'all done' }] },
+  ])
+
+  const events = new EventBus()
+  const res = await run({
+    task: 'parallel then exclusive',
+    provider,
+    tools,
+    policy: new RulePolicy({ defaultVerdict: 'allow' }),
+    events,
+  })
+  expect(res.reason).toBe('completed')
+
+  // p_fast starts before p_slow ends (true overlap) and finishes first,
+  // while exclusive_write only starts after p_slow settles.
+  expect(timeline.indexOf('start:p_fast')).toBeLessThan(timeline.indexOf('end:p_slow'))
+  expect(timeline.indexOf('end:p_fast')).toBeLessThan(timeline.indexOf('end:p_slow'))
+  expect(timeline.indexOf('start:exclusive_write')).toBeGreaterThan(timeline.indexOf('end:p_slow'))
+
+  // Results in message history & events are strictly in model-call order [c1, c2, c3].
+  expect(provider.calls[1]?.messages[2]?.content).toEqual([
+    { type: 'tool_result', toolUseId: 'c1', content: 'slow-res' },
+    { type: 'tool_result', toolUseId: 'c2', content: 'fast-res' },
+    { type: 'tool_result', toolUseId: 'c3', content: 'write-res' },
+  ])
+})

@@ -7,6 +7,7 @@ import {
   Copy,
   Cpu,
   Download,
+  FolderOpen,
   ChevronLeft,
   ChevronRight,
   RefreshCw,
@@ -59,6 +60,14 @@ interface SessionSummary {
   title: string
   messageCount: number
   updatedAt: number
+}
+
+interface WorkspaceRecord {
+  id: string
+  title: string
+  path: string
+  status: 'ok' | 'missing-dir'
+  isDefault: boolean
 }
 
 interface TraceEvent {
@@ -172,6 +181,13 @@ export default function App() {
   )
 
   const [sessions, setSessions] = useState<SessionSummary[]>([])
+  const [workspaces, setWorkspaces] = useState<WorkspaceRecord[]>([])
+  const [activeWorkspaceId, setActiveWorkspaceId] = useState<string>(
+    () => localStorage.getItem('openharness.activeWorkspaceId') ?? 'default',
+  )
+  const [showAddWorkspace, setShowAddWorkspace] = useState(false)
+  const [newWorkspacePath, setNewWorkspacePath] = useState('')
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null)
   const [activeSessionId, setActiveSessionId] = useState<string | null>(() =>
     initialRoute.sessionId ?? localStorage.getItem('openharness.activeSessionId'),
   )
@@ -203,6 +219,7 @@ export default function App() {
 
   useEffect(() => {
     refreshCredentials()
+    refreshWorkspaces()
     const targetSession = initialRoute.sessionId ?? activeSessionId
     if (targetSession) {
       loadSession(targetSession, false)
@@ -286,6 +303,39 @@ export default function App() {
     const res = await fetch('/api/sessions')
     const data = (await res.json()) as { sessions?: SessionSummary[] }
     setSessions(data.sessions ?? [])
+  }
+
+  async function refreshWorkspaces() {
+    try {
+      const res = await fetch('/api/workspaces')
+      if (!res.ok) return
+      const data = (await res.json()) as { workspaces?: WorkspaceRecord[] }
+      setWorkspaces(data.workspaces ?? [])
+    } catch { /* ignore */ }
+  }
+
+  function selectWorkspace(id: string) {
+    setActiveWorkspaceId(id)
+    localStorage.setItem('openharness.activeWorkspaceId', id)
+  }
+
+  async function handleAddWorkspace() {
+    setWorkspaceError(null)
+    if (!newWorkspacePath.trim()) return
+    const res = await fetch('/api/workspaces', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: newWorkspacePath.trim() }),
+    })
+    const data = (await res.json()) as { workspace?: WorkspaceRecord; workspaces?: WorkspaceRecord[]; error?: string }
+    if (!res.ok) {
+      setWorkspaceError(data.error ?? '添加工作区失败')
+      return
+    }
+    setWorkspaces(data.workspaces ?? [])
+    if (data.workspace) selectWorkspace(data.workspace.id)
+    setNewWorkspacePath('')
+    setShowAddWorkspace(false)
   }
 
   async function loadSession(sessionId: string, pushUrl = true) {
@@ -455,6 +505,7 @@ export default function App() {
         body: JSON.stringify({
           runId: `run-${Date.now()}`,
           ...(activeSessionId ? { sessionId: activeSessionId } : {}),
+          ...(activeWorkspaceId ? { workspaceId: activeWorkspaceId } : {}),
           ...(rewindToUserTurn !== undefined ? { rewindToUserTurn } : {}),
           task,
           provider,
@@ -702,6 +753,60 @@ export default function App() {
 
           {activePage === 'chat' && (
             <>
+              {/* Workspace Selector */}
+              <div className="mb-3 rounded-lg border bg-background p-2 text-xs space-y-1.5">
+                <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+                  <span className="flex items-center gap-1 font-medium">
+                    <FolderOpen className="h-3 w-3" /> Workspace
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowAddWorkspace(!showAddWorkspace)
+                      setWorkspaceError(null)
+                    }}
+                    className="text-[11px] text-chestnut hover:underline cursor-pointer"
+                  >
+                    {showAddWorkspace ? '取消' : '+ 绑定目录'}
+                  </button>
+                </div>
+                <select
+                  aria-label="Active Workspace"
+                  value={activeWorkspaceId}
+                  onChange={e => selectWorkspace(e.target.value)}
+                  className="h-7 w-full rounded border border-input bg-background px-1.5 text-xs font-medium"
+                >
+                  {workspaces.length === 0 && <option value="default">Default Sandbox</option>}
+                  {workspaces.map(ws => (
+                    <option key={ws.id} value={ws.id}>
+                      {ws.title} {ws.status === 'missing-dir' ? '(missing)' : ''}
+                    </option>
+                  ))}
+                </select>
+                {(() => {
+                  const cur = workspaces.find(w => w.id === activeWorkspaceId)
+                  return cur ? (
+                    <div className="truncate font-mono text-[10px] text-muted-foreground" title={cur.path}>
+                      {cur.path}
+                    </div>
+                  ) : null
+                })()}
+                {showAddWorkspace && (
+                  <div className="space-y-1.5 border-t pt-1.5">
+                    <Input
+                      value={newWorkspacePath}
+                      onChange={e => setNewWorkspacePath(e.target.value)}
+                      placeholder="/path/to/project"
+                      className="h-7 font-mono text-[11px]"
+                    />
+                    <Button size="sm" className="h-7 w-full text-[11px]" onClick={handleAddWorkspace}>
+                      确认绑定
+                    </Button>
+                    {workspaceError && <div className="text-[11px] text-destructive">{workspaceError}</div>}
+                  </div>
+                )}
+              </div>
+
               <Button
                 variant="outline"
                 className="mb-3 w-full justify-start bg-background text-xs"

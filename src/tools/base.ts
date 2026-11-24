@@ -18,6 +18,8 @@ export interface Tool {
   readonly name: string
   readonly description: string
   readonly inputSchema: Record<string, unknown>
+  /** Read-only / side-effect-free tools can set `parallel: true` to run concurrently in a batch. */
+  readonly parallel?: boolean
   run(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> | ToolResult
 }
 
@@ -54,6 +56,10 @@ export class ToolRegistry {
       description: t.description,
       inputSchema: t.inputSchema,
     }))
+  }
+
+  isParallel(name: string): boolean {
+    return Boolean(this.tools.get(name)?.parallel)
   }
 
   async run(name: string, args: Record<string, unknown>, ctx: ToolContext, spillDir?: string): Promise<ToolResult> {

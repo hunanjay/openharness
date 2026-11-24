@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { EventBus, type HarnessEvent } from '../core/events.js'
@@ -15,12 +14,13 @@ import { RulePolicy, type PolicyVerdict } from '../safety/permissions.js'
 import { CredentialStore, type ProviderCredentialKey } from '../state/credentials.js'
 import { rewindMessagesToUserTurn, sanitizeSessionId, type SessionPersistence } from '../state/session.js'
 import { SqliteSessionPersistence } from '../state/sqlite-session.js'
+import { WorkspaceStore } from '../state/workspaces.js'
 import { ToolRegistry } from '../tools/base.js'
 import { createBashTool, createEditFileTool, createEditTool, createLocalWorkspace, createPiTools, createReadFileTool, createReadTool, createWriteFileTool, createWriteTool } from '../tools/fs.js'
 import { McpGatewayClient, type McpExposureMode, type McpGatewayServerRegistration } from '../tools/mcp.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
-const workspaceDir = mkdtempSync(join(tmpdir(), 'openharness-web-'))
+const defaultWorkspaceDir = join(process.cwd(), '.openharness', 'workspace')
 
 function loadDotEnv(filePath: string): void {
   if (!existsSync(filePath)) return
@@ -55,6 +55,27 @@ function getDefaultSessionDb(): SqliteSessionPersistence {
   return defaultSessionDb
 }
 
+let defaultWorkspaceStore: WorkspaceStore | undefined
+function getDefaultWorkspaceStore(): WorkspaceStore {
+  if (!defaultWorkspaceStore) {
+    defaultWorkspaceStore = new WorkspaceStore(join(process.cwd(), '.openharness', 'workspaces.db'), defaultWorkspaceDir)
+  }
+  return defaultWorkspaceStore
+}
+
+function resolveActiveWorkspaceDir(workspaceId?: string): string {
+  const store = getDefaultWorkspaceStore()
+  if (workspaceId) {
+    const ws = store.get(workspaceId)
+    if (!ws) throw new Error(`Workspace not found: ${workspaceId}`)
+    if (!existsSync(ws.path) || !statSync(ws.path).isDirectory()) {
+      throw new Error(`Workspace directory missing: ${ws.path}`)
+    }
+    return ws.path
+  }
+  return store.get('default')?.path ?? defaultWorkspaceDir
+}
+
 interface PendingApproval {
   readonly resolve: (approved: boolean) => void
 }
@@ -66,6 +87,7 @@ const activeSessions = new Set<string>()
 interface RunPayload {
   readonly runId: string
   readonly sessionId?: string
+  readonly workspaceId?: string
   readonly rewindToUserTurn?: number
   readonly task: string
   readonly provider: 'replay' | 'deepseek-native' | 'deepseek' | 'openai' | 'anthropic' | 'volcengine' | 'qwen'
@@ -111,7 +133,7 @@ function buildProvider(payload: RunPayload): LLMProvider {
           content: [
             {
               type: 'text',
-              text: `Harness verification complete.\n\n- Workspace: \`${workspaceDir}\`\n- Checked policy enforcement, tool execution, and event trace logging.`,
+              text: `Harness verification complete.\n\n- Workspace: \`${resolveActiveWorkspaceDir(payload.workspaceId)}\`\n- Checked policy enforcement, tool execution, and event trace logging.`,
             },
           ],
         },
@@ -255,8 +277,45 @@ export function createHarnessServer(sessionDb: SessionPersistence = getDefaultSe
       return
     }
 
+    if (req.method === 'GET' && url.pathname === '/api/workspaces') {
+      const store = getDefaultWorkspaceStore()
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ workspaces: store.list(), defaultWorkspaceId: 'default' }))
+      return
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/workspaces') {
+      try {
+        const body = await readJsonBody<{ path?: string; title?: string }>(req)
+        if (!body?.path?.trim()) {
+          res.writeHead(400, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: 'Missing workspace path' }))
+          return
+        }
+        const store = getDefaultWorkspaceStore()
+        const workspace = store.add(body.path, body.title)
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ workspace, workspaces: store.list() }))
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }))
+      }
+      return
+    }
+
+    if (req.method === 'DELETE' && url.pathname.startsWith('/api/workspaces/')) {
+      const id = decodeURIComponent(url.pathname.slice('/api/workspaces/'.length))
+      const store = getDefaultWorkspaceStore()
+      const deleted = store.delete(id)
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ deleted, workspaces: store.list() }))
+      return
+    }
+
     if (url.pathname.startsWith('/api/mcp')) {
       const client = new McpGatewayClient({ baseUrl: mcpGatewayUrl })
+      const activeWsId = url.searchParams.get('workspaceId') ?? undefined
+      const workspaceDir = resolveActiveWorkspaceDir(activeWsId)
       const builtinTools = createPiTools(workspaceDir)
       const builtinDescriptors = builtinTools.map(t => ({
         name: t.name,
@@ -567,12 +626,13 @@ export function createHarnessServer(sessionDb: SessionPersistence = getDefaultSe
         if (verdict === 'deny') deny.push(tool)
       }
 
-      const workspace = createLocalWorkspace(workspaceDir)
+      const activeRunWorkspaceDir = resolveActiveWorkspaceDir(payload.workspaceId)
+      const workspace = createLocalWorkspace(activeRunWorkspaceDir)
       const tools = new ToolRegistry()
         .register(createReadTool(workspace))
         .register(createWriteTool(workspace))
         .register(createEditTool(workspace))
-        .register(createBashTool({ cwd: workspaceDir }))
+        .register(createBashTool({ cwd: activeRunWorkspaceDir }))
         .register(createReadFileTool(workspace))
         .register(createWriteFileTool(workspace))
         .register(createEditFileTool(workspace))
@@ -594,7 +654,7 @@ export function createHarnessServer(sessionDb: SessionPersistence = getDefaultSe
           tools,
           policy,
           mode: payload.mode ?? 'ask_for_approve',
-          cwd: workspaceDir,
+          cwd: activeRunWorkspaceDir,
           events,
           session: { id: sessionId, store: sessionStore, runId: payload.runId, model: payload.model?.trim() || '' },
           signal: controller.signal,
@@ -658,6 +718,6 @@ if (isMain) {
   const server = createHarnessServer()
   server.listen(port, '127.0.0.1', () => {
     console.log(`OpenHarness Web UI running at http://127.0.0.1:${port}`)
-    console.log(`Sandbox workspace: ${workspaceDir}`)
+    console.log(`Default workspace: ${resolveActiveWorkspaceDir()}`)
   })
 }

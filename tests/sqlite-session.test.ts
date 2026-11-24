@@ -138,3 +138,30 @@ it('persists repeated compaction across multiple tool turns and resumes after re
     expect(next.calls[0]?.messages.slice(0, -1)).toEqual(before)
   } finally { db.close(); rmSync(dir, { recursive: true, force: true }) }
 })
+
+it('persists workspaces in SQLite and checks live directory status', async () => {
+  const { WorkspaceStore } = await import('../src/state/workspaces.js')
+  const { mkdirSync } = await import('node:fs')
+  const dir = mkdtempSync(join(tmpdir(), 'openharness-ws-'))
+  const projDir = join(dir, 'my-project')
+  mkdirSync(projDir)
+  const dbPath = join(dir, 'workspaces.db')
+  try {
+    const store1 = new WorkspaceStore(dbPath, join(dir, 'default-ws'))
+    expect(store1.list().map(w => w.id)).toEqual(['default'])
+    const added = store1.add(projDir, 'My Project')
+    expect(added.status).toBe('ok')
+    store1.close()
+
+    rmSync(projDir, { recursive: true, force: true })
+    const store2 = new WorkspaceStore(dbPath, join(dir, 'default-ws'))
+    const found = store2.get(added.id)!
+    expect(found.title).toBe('My Project')
+    expect(found.status).toBe('missing-dir')
+    expect(store2.delete('default')).toBe(false)
+    expect(store2.delete(added.id)).toBe(true)
+    store2.close()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

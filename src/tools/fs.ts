@@ -100,6 +100,7 @@ export function createReadTool(workspace: Workspace, name = 'read'): Tool {
     name,
     description: 'Read a UTF-8 file within the working directory, optionally sliced by 1-indexed line offset and limit.',
     inputSchema: readSchema,
+    parallel: true,
     async run(args) {
       const raw = await workspace.readFile(String(args['path'] ?? ''))
       const offset = typeof args['offset'] === 'number' ? args['offset'] : undefined

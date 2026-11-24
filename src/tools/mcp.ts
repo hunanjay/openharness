@@ -197,10 +197,12 @@ export class McpGatewayClient {
   }
 
   createTool(descriptor: McpGatewayToolDescriptor): Tool {
+    const isReadOnlyMeta = descriptor.name === 'mcp_list_tools' || descriptor.name === 'mcp_describe_tool'
     return {
       name: descriptor.name,
       description: descriptor.description,
       inputSchema: descriptor.inputSchema,
+      ...(isReadOnlyMeta ? { parallel: true } : {}),
       run: (args: Record<string, unknown>, ctx: ToolContext) => this.callTool(descriptor.name, args, ctx.signal),
     }
   }
