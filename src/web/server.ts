@@ -16,7 +16,7 @@ import { CredentialStore, type ProviderCredentialKey } from '../state/credential
 import { rewindMessagesToUserTurn, sanitizeSessionId, type SessionPersistence } from '../state/session.js'
 import { SqliteSessionPersistence } from '../state/sqlite-session.js'
 import { ToolRegistry } from '../tools/base.js'
-import { createLocalWorkspace, createReadFileTool, createWriteFileTool } from '../tools/fs.js'
+import { createBashTool, createEditFileTool, createEditTool, createLocalWorkspace, createReadFileTool, createReadTool, createWriteFileTool, createWriteTool } from '../tools/fs.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const workspaceDir = mkdtempSync(join(tmpdir(), 'openharness-web-'))
@@ -72,8 +72,13 @@ interface RunPayload {
   readonly baseUrl?: string
   readonly thinking?: boolean
   readonly policy?: {
+    readonly read?: PolicyVerdict
+    readonly write?: PolicyVerdict
+    readonly edit?: PolicyVerdict
+    readonly bash?: PolicyVerdict
     readonly read_file?: PolicyVerdict
     readonly write_file?: PolicyVerdict
+    readonly edit_file?: PolicyVerdict
   }
 }
 
@@ -347,13 +352,30 @@ export function createHarnessServer(sessionDb: SessionPersistence = getDefaultSe
 
       const allow: string[] = []
       const deny: string[] = []
-      for (const [tool, verdict] of Object.entries(payload.policy ?? {})) {
+      const rawPolicy = payload.policy ?? {}
+      const resolvedPolicy: Record<string, PolicyVerdict | undefined> = {
+        read: rawPolicy.read ?? rawPolicy.read_file,
+        write: rawPolicy.write ?? rawPolicy.write_file,
+        edit: rawPolicy.edit ?? rawPolicy.edit_file ?? rawPolicy.write ?? rawPolicy.write_file,
+        bash: rawPolicy.bash,
+        read_file: rawPolicy.read_file ?? rawPolicy.read,
+        write_file: rawPolicy.write_file ?? rawPolicy.write,
+        edit_file: rawPolicy.edit_file ?? rawPolicy.edit ?? rawPolicy.write_file ?? rawPolicy.write,
+      }
+      for (const [tool, verdict] of Object.entries(resolvedPolicy)) {
         if (verdict === 'allow') allow.push(tool)
         if (verdict === 'deny') deny.push(tool)
       }
 
       const workspace = createLocalWorkspace(workspaceDir)
-      const tools = new ToolRegistry().register(createReadFileTool(workspace)).register(createWriteFileTool(workspace))
+      const tools = new ToolRegistry()
+        .register(createReadTool(workspace))
+        .register(createWriteTool(workspace))
+        .register(createEditTool(workspace))
+        .register(createBashTool({ cwd: workspaceDir }))
+        .register(createReadFileTool(workspace))
+        .register(createWriteFileTool(workspace))
+        .register(createEditFileTool(workspace))
       const policy = new RulePolicy({ allow, deny, defaultVerdict: 'ask' })
 
         const provider = buildProvider(payload)

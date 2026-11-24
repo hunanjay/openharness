@@ -90,8 +90,10 @@ interface StoredSettings {
   provider?: ProviderId
   model?: string
   thinking?: boolean
-  policyWrite?: PolicyVerdict
   policyRead?: PolicyVerdict
+  policyWrite?: PolicyVerdict
+  policyEdit?: PolicyVerdict
+  policyBash?: PolicyVerdict
   showTrace?: boolean
 }
 
@@ -148,8 +150,10 @@ export default function App() {
   const [thinking, setThinking] = useState(initialSettings.thinking ?? true)
   const [apiKey, setApiKey] = useState('')
   const [credentials, setCredentials] = useState<CredentialStatus[]>([])
-  const [policyWrite, setPolicyWrite] = useState<PolicyVerdict>(initialSettings.policyWrite ?? 'ask')
   const [policyRead, setPolicyRead] = useState<PolicyVerdict>(initialSettings.policyRead ?? 'allow')
+  const [policyWrite, setPolicyWrite] = useState<PolicyVerdict>(initialSettings.policyWrite ?? 'ask')
+  const [policyEdit, setPolicyEdit] = useState<PolicyVerdict>(initialSettings.policyEdit ?? 'ask')
+  const [policyBash, setPolicyBash] = useState<PolicyVerdict>(initialSettings.policyBash ?? 'ask')
 
   const [sessions, setSessions] = useState<SessionSummary[]>([])
   const [activeSessionId, setActiveSessionId] = useState<string | null>(() =>
@@ -214,9 +218,9 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem(
       SETTINGS_STORAGE_KEY,
-      JSON.stringify({ provider, model, thinking, policyWrite, policyRead }),
+      JSON.stringify({ provider, model, thinking, policyRead, policyWrite, policyEdit, policyBash }),
     )
-  }, [provider, model, thinking, policyWrite, policyRead])
+  }, [provider, model, thinking, policyRead, policyWrite, policyEdit, policyBash])
 
   useLayoutEffect(() => {
     const textarea = inputRef.current
@@ -435,7 +439,15 @@ export default function App() {
           model,
           thinking,
           apiKey,
-          policy: { write_file: policyWrite, read_file: policyRead },
+          policy: {
+            read: policyRead,
+            write: policyWrite,
+            edit: policyEdit,
+            bash: policyBash,
+            read_file: policyRead,
+            write_file: policyWrite,
+            edit_file: policyEdit,
+          },
         }),
       })
 
@@ -1121,7 +1133,19 @@ export default function App() {
                   </label>
                   <Card className="p-2.5 space-y-2">
                     <div className="flex items-center justify-between text-xs">
-                      <code className="font-mono text-[11px]">write_file</code>
+                      <code className="font-mono text-[11px]">read</code>
+                      <select
+                        value={policyRead}
+                        onChange={e => setPolicyRead(e.target.value as PolicyVerdict)}
+                        className="h-7 rounded border border-input bg-background px-1.5 text-xs"
+                      >
+                        <option value="allow">allow</option>
+                        <option value="ask">ask</option>
+                        <option value="deny">deny</option>
+                      </select>
+                    </div>
+                    <div className="flex items-center justify-between text-xs">
+                      <code className="font-mono text-[11px]">write</code>
                       <select
                         value={policyWrite}
                         onChange={e => setPolicyWrite(e.target.value as PolicyVerdict)}
@@ -1133,14 +1157,26 @@ export default function App() {
                       </select>
                     </div>
                     <div className="flex items-center justify-between text-xs">
-                      <code className="font-mono text-[11px]">read_file</code>
+                      <code className="font-mono text-[11px]">edit</code>
                       <select
-                        value={policyRead}
-                        onChange={e => setPolicyRead(e.target.value as PolicyVerdict)}
+                        value={policyEdit}
+                        onChange={e => setPolicyEdit(e.target.value as PolicyVerdict)}
                         className="h-7 rounded border border-input bg-background px-1.5 text-xs"
                       >
-                        <option value="allow">allow</option>
                         <option value="ask">ask</option>
+                        <option value="allow">allow</option>
+                        <option value="deny">deny</option>
+                      </select>
+                    </div>
+                    <div className="flex items-center justify-between text-xs">
+                      <code className="font-mono text-[11px]">bash</code>
+                      <select
+                        value={policyBash}
+                        onChange={e => setPolicyBash(e.target.value as PolicyVerdict)}
+                        className="h-7 rounded border border-input bg-background px-1.5 text-xs"
+                      >
+                        <option value="ask">ask</option>
+                        <option value="allow">allow</option>
                         <option value="deny">deny</option>
                       </select>
                     </div>

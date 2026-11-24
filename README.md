@@ -58,18 +58,25 @@ system: {
 
 Sections are sorted by order and then name and evaluated before each model request. `cwd`, `provider`, `model`, and explicitly supplied variables are available for interpolation; unknown variables and duplicate section names cause an error. Set `interpolate: false` for literal section text. Memory files are explicitly selected, read as literal text, and must come from trusted configuration; they are not automatically discovered or sandboxed. The actual assembled prompt is included in each recorded LLM response event.
 
-## File tools
+## Core tools (pi-style)
 
-Bind file tools to a workspace when registering them. The local workspace applies the path sandbox; custom workspaces can implement `readFile` and `writeFile` for another environment.
+OpenHarness provides the four core pi-agent tools (`read`, `write`, `edit`, `bash`). Bind file tools (`read`, `write`, `edit`) to a workspace when registering them, or use `createPiTools(cwd)` to register all four:
 
 ```ts
 const workspace = createLocalWorkspace('/path/to/workspace')
 const tools = new ToolRegistry()
-  .register(createReadFileTool(workspace))
-  .register(createWriteFileTool(workspace))
+  .register(createReadTool(workspace))
+  .register(createWriteTool(workspace))
+  .register(createEditTool(workspace))
+  .register(createBashTool({ cwd: '/path/to/workspace' }))
 ```
 
-For compatibility, `readFileTool` and `writeFileTool` still use the run's `cwd` (or the process directory). New code should bind a workspace explicitly. General-purpose tools only need the cancellation signal in their context.
+- `read`: Read UTF-8 file contents, with optional 1-indexed `offset` and `limit` line slicing.
+- `write`: Create or overwrite UTF-8 files (automatically creating parent directories within the sandbox).
+- `edit`: Replace an exact, unique occurrence of `oldText` with `newText` (fails if `oldText` is missing or ambiguous, and preserves CRLF/LF line endings).
+- `bash`: Execute shell commands in the workspace directory with cooperative abort/process-group termination and stdout/stderr capture.
+
+For compatibility, `createReadFileTool`, `createWriteFileTool`, `createEditFileTool`, `readFileTool`, and `writeFileTool` remain available. New code should bind a workspace explicitly.
 
 ## Runtime boundaries
 

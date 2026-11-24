@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { expect, it } from 'vitest'
 import { PathSandbox } from '../src/safety/sandbox.js'
 import { ToolRegistry } from '../src/tools/base.js'
-import { readFileTool, writeFileTool } from '../src/tools/fs.js'
+import { createBashTool, createEditTool, createLocalWorkspace, createPiTools, createReadTool, createWriteTool, readFileTool, writeFileTool } from '../src/tools/fs.js'
 
 it('validates tool arguments against the declared schema before execution', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'tools-'))
@@ -66,4 +66,73 @@ it('runs injected workspace tools without a local directory or filesystem sandbo
 it('rejects non-text tool results instead of forwarding unsupported data', async () => {
   const registry = new ToolRegistry().register({ name: 'structured', description: '', inputSchema: {}, run: () => ({ content: { value: 1 } } as never) })
   expect(await registry.run('structured', {}, { signal: new AbortController().signal })).toMatchObject({ isError: true, content: expect.stringContaining('must be text') })
+})
+
+it('supports pi-style read (with offset/limit), write, edit (unique match), and bash tools', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-tools-'))
+  try {
+    const registry = new ToolRegistry()
+    for (const tool of createPiTools(dir)) registry.register(tool)
+    const ctx = { signal: new AbortController().signal }
+
+    // 1. write
+    expect(await registry.run('write', { path: 'notes.txt', content: 'line1\nline2\nline3\nline4' }, ctx)).toEqual({
+      content: 'Wrote 23 bytes to notes.txt',
+    })
+
+    // 2. read with offset and limit
+    expect(await registry.run('read', { path: 'notes.txt', offset: 2, limit: 2 }, ctx)).toEqual({
+      content: 'line2\nline3',
+    })
+
+    // 3. edit requires unique match
+    expect(await registry.run('edit', { path: 'notes.txt', oldText: 'missing', newText: 'x' }, ctx)).toMatchObject({
+      isError: true,
+      content: expect.stringContaining('Could not find exact oldText'),
+    })
+    expect(await registry.run('edit', { path: 'notes.txt', oldText: 'line', newText: 'LINE' }, ctx)).toMatchObject({
+      isError: true,
+      content: expect.stringContaining('Found multiple matches'),
+    })
+    expect(await registry.run('edit', { path: 'notes.txt', oldText: 'line2\nline3', newText: 'LINE2\nLINE3' }, ctx)).toMatchObject({
+      content: expect.stringContaining('Edited notes.txt'),
+    })
+    expect(await registry.run('read', { path: 'notes.txt' }, ctx)).toEqual({
+      content: 'line1\nLINE2\nLINE3\nline4',
+    })
+
+    // 4. bash execution & non-zero exit code
+    const echoRes = await registry.run('bash', { command: 'printf "hello from bash"' }, ctx)
+    expect(echoRes).toEqual({ content: 'hello from bash' })
+
+    const failRes = await registry.run('bash', { command: 'echo "oops" >&2; exit 2' }, ctx)
+    expect(failRes).toMatchObject({
+      isError: true,
+      content: expect.stringContaining('exit code 2'),
+    })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+it('preserves CRLF line endings when editing CRLF files and terminates bash on timeout', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-edge-'))
+  try {
+    const ws = createLocalWorkspace(dir)
+    const registry = new ToolRegistry({ timeoutMs: 40 })
+      .register(createWriteTool(ws))
+      .register(createEditTool(ws))
+      .register(createReadTool(ws))
+      .register(createBashTool({ cwd: dir }))
+    const ctx = { signal: new AbortController().signal }
+
+    await registry.run('write', { path: 'win.txt', content: 'alpha\r\nbeta\r\ngamma' }, ctx)
+    expect(await registry.run('edit', { path: 'win.txt', oldText: 'alpha\nbeta', newText: 'ALPHA\nBETA' }, ctx)).not.toHaveProperty('isError')
+    expect(readFileSync(join(dir, 'win.txt'), 'utf8')).toBe('ALPHA\r\nBETA\r\ngamma')
+
+    const timedOut = await registry.run('bash', { command: 'sleep 5' }, ctx)
+    expect(timedOut).toMatchObject({ isError: true })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
