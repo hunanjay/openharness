@@ -26,6 +26,8 @@ describe('local web server', () => {
   it('blocks cross-origin writes, simple requests, and DNS rebinding hosts', async () => {
     expect((await fetch(`${base}/api/credentials`, { method: 'POST', headers: { origin: 'https://evil.example', 'content-type': 'application/json' }, body: '{}' })).status).toBe(403)
     expect((await fetch(`${base}/api/credentials`, { method: 'POST', headers: { 'content-type': 'text/plain' }, body: '{}' })).status).toBe(415)
+    expect((await fetch(`${base}/api/credentials`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{invalid-json' })).status).toBe(400)
+    expect((await fetch(`${base}/%2e%2e/package.json`)).status).toBe(404)
     const status = await new Promise<number | undefined>((resolveStatus, reject) => { const req = request(`${base}/api/sessions`, { headers: { host: `evil.example:${new URL(base).port}` } }, res => { res.resume(); resolveStatus(res.statusCode) }); req.on('error', reject); req.end() })
     expect(status).toBe(403)
   })

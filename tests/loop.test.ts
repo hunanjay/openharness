@@ -270,3 +270,56 @@ it('runs parallel tools concurrently in a bounded pool while committing results 
     { type: 'tool_result', toolUseId: 'c3', content: 'write-res' },
   ])
 })
+
+it('preserves completed sibling tool results when another parallel tool throws in a hook', async () => {
+  const events = new EventBus()
+  const tools = new ToolRegistry()
+    .register({
+      name: 'p_ok',
+      description: 'succeeds',
+      inputSchema: {},
+      parallel: true,
+      async run() {
+        return { content: 'sibling-completed' }
+      },
+    })
+    .register({
+      name: 'p_throw',
+      description: 'hook throws',
+      inputSchema: {},
+      parallel: true,
+      async run() {
+        return { content: 'never-committed' }
+      },
+    })
+
+  const provider = new ReplayProvider([
+    {
+      stopReason: 'tool_use',
+      content: [
+        { type: 'tool_use', id: 'c1', name: 'p_ok', input: {} },
+        { type: 'tool_use', id: 'c2', name: 'p_throw', input: {} },
+      ],
+    },
+  ])
+
+  await expect(
+    run({
+      task: 'parallel hook failure',
+      provider,
+      tools,
+      policy: new RulePolicy({ defaultVerdict: 'allow' }),
+      events,
+      hooks: {
+        postTool(call) {
+          if (call.name === 'p_throw') throw new Error('postTool exploded')
+        },
+      },
+    }),
+  ).rejects.toThrow('postTool exploded')
+
+  const toolResults = events.history.filter(e => e.type === 'tool/result')
+  expect(toolResults).toHaveLength(1)
+  expect(toolResults[0]).toMatchObject({ type: 'tool/result', callId: 'c1', output: 'sibling-completed' })
+  expect(events.history.some(e => e.type === 'tool/error' && e.callId === 'c2')).toBe(true)
+})

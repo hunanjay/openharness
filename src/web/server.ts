@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { existsSync, readFileSync, statSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { EventBus, type HarnessEvent } from '../core/events.js'
 import { run, type RunMode } from '../core/loop.js'
@@ -11,6 +11,7 @@ import { DeepSeekProvider } from '../providers/deepseek.js'
 import { OpenAICompatibleProvider } from '../providers/openai.js'
 import { ReplayProvider } from '../providers/replay.js'
 import { RulePolicy, type PolicyVerdict } from '../safety/permissions.js'
+import { PathSandbox } from '../safety/sandbox.js'
 import { CredentialStore, type ProviderCredentialKey } from '../state/credentials.js'
 import { rewindMessagesToUserTurn, sanitizeSessionId, type SessionPersistence } from '../state/session.js'
 import { SqliteSessionPersistence } from '../state/sqlite-session.js'
@@ -184,34 +185,69 @@ function sendSse(res: ServerResponse, event: string, data: unknown): void {
   res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
 }
 
-async function readJsonBody<T>(req: IncomingMessage): Promise<T> {
-  const chunks: Buffer[] = []
-  for await (const chunk of req) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+const MAX_JSON_BODY_BYTES = 10 * 1024 * 1024
+
+class HttpRequestError extends Error {
+  constructor(readonly statusCode: number, message: string) {
+    super(message)
   }
-  return JSON.parse(Buffer.concat(chunks).toString('utf8')) as T
+}
+
+async function readJsonBody<T>(req: IncomingMessage, maxBytes = MAX_JSON_BODY_BYTES): Promise<T> {
+  const chunks: Buffer[] = []
+  let total = 0
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    total += buf.length
+    if (total > maxBytes) {
+      throw new HttpRequestError(413, `Payload exceeds maximum size of ${maxBytes} bytes`)
+    }
+    chunks.push(buf)
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8')) as T
+  } catch {
+    throw new HttpRequestError(400, 'Malformed JSON request body')
+  }
 }
 
 function loadAsset(urlPath: string): { content: Buffer; contentType: string } | undefined {
-  const distDir = join(process.cwd(), 'web', 'dist')
-  const relPath = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '')
-  const candidate = join(distDir, relPath)
-  if (existsSync(candidate)) {
-    const ext = candidate.split('.').pop() ?? ''
-    const mime: Record<string, string> = {
-      html: 'text/html; charset=utf-8',
-      js: 'application/javascript; charset=utf-8',
-      css: 'text/css; charset=utf-8',
-      svg: 'image/svg+xml',
-      png: 'image/png',
-      json: 'application/json',
-    }
-    return { content: readFileSync(candidate), contentType: mime[ext] ?? 'application/octet-stream' }
+  let decodedPath: string
+  try {
+    decodedPath = decodeURIComponent(urlPath)
+  } catch {
+    return undefined
   }
-  const hasExtension = /\.[a-zA-Z0-9]+$/.test(urlPath)
+  if (decodedPath.includes('\0')) return undefined
+  const distDir = resolve(process.cwd(), 'web', 'dist')
+  const relPath = decodedPath === '/' ? 'index.html' : decodedPath.replace(/^\/+/, '')
+  if (existsSync(distDir) && statSync(distDir).isDirectory()) {
+    try {
+      const candidate = new PathSandbox(distDir).resolveSafe(relPath)
+      if (existsSync(candidate) && statSync(candidate).isFile()) {
+        const ext = candidate.split('.').pop() ?? ''
+        const mime: Record<string, string> = {
+          html: 'text/html; charset=utf-8',
+          js: 'application/javascript; charset=utf-8',
+          css: 'text/css; charset=utf-8',
+          svg: 'image/svg+xml',
+          png: 'image/png',
+          json: 'application/json',
+        }
+        return { content: readFileSync(candidate), contentType: mime[ext] ?? 'application/octet-stream' }
+      }
+    } catch {
+      return undefined
+    }
+  } else {
+    const candidate = resolve(distDir, relPath)
+    const rel = relative(distDir, candidate)
+    if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return undefined
+  }
+  const hasExtension = /\.[a-zA-Z0-9]+$/.test(decodedPath)
   if (!hasExtension) {
     const distIndex = join(distDir, 'index.html')
-    if (existsSync(distIndex)) {
+    if (existsSync(distIndex) && statSync(distIndex).isFile()) {
       return { content: readFileSync(distIndex), contentType: 'text/html; charset=utf-8' }
     }
     const localPath = join(__dirname, 'index.html')
@@ -223,6 +259,7 @@ function loadAsset(urlPath: string): { content: Buffer; contentType: string } | 
 
 export function createHarnessServer(sessionDb: SessionPersistence = getDefaultSessionDb()) {
   return createServer(async (req, res) => {
+    try {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
     const host = req.headers.host
     let allowedHost = false
@@ -709,6 +746,15 @@ export function createHarnessServer(sessionDb: SessionPersistence = getDefaultSe
 
     res.writeHead(404, { 'Content-Type': 'text/plain' })
     res.end('Not Found')
+    } catch (err) {
+      if (!res.headersSent) {
+        const status = err instanceof HttpRequestError ? err.statusCode : 500
+        res.writeHead(status, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }))
+      } else if (!res.writableEnded) {
+        res.end()
+      }
+    }
   })
 }
 

@@ -226,8 +226,9 @@ async function executeToolBatch(
     }
 
     // 2. Execute approved calls in a bounded rolling pool, committing results in model order.
-    const outcomes: Array<{ result: ToolResult; durationMs: number; error?: unknown }> = new Array(group.length)
+    const outcomes: Array<{ result?: ToolResult; durationMs: number; error?: unknown } | undefined> = new Array(group.length)
     let cursor = 0
+    let firstError: unknown
     const runWorker = async () => {
       while (cursor < approvedCalls.length) {
         const item = approvedCalls[cursor++]!
@@ -235,7 +236,12 @@ async function executeToolBatch(
           outcomes[item.index] = { result: item.immediate, durationMs: 0 }
           continue
         }
-        ctx.signal.throwIfAborted()
+        if (ctx.signal.aborted || firstError !== undefined) {
+          if (firstError === undefined) {
+            try { ctx.signal.throwIfAborted() } catch (err) { firstError = err }
+          }
+          break
+        }
         const toolStartedAt = performance.now()
         events.emit({ type: 'tool/start', turn, tool: item.call.name, callId: item.call.id, timestamp: Date.now() })
         try {
@@ -252,8 +258,8 @@ async function executeToolBatch(
             error: error instanceof Error ? error.message : String(error),
             timestamp: Date.now(),
           })
-          outcomes[item.index] = { result: { content: '', isError: true }, durationMs, error }
-          throw error
+          outcomes[item.index] = { durationMs, error }
+          firstError ??= error
         }
       }
     }
@@ -263,8 +269,11 @@ async function executeToolBatch(
 
     for (let i = 0; i < group.length; i++) {
       const call = group[i]!
-      const outcome = outcomes[i]!
-      if (outcome.error !== undefined) throw outcome.error
+      const outcome = outcomes[i]
+      if (!outcome?.result) {
+        firstError ??= outcome?.error
+        continue
+      }
       events.emit({
         type: 'tool/result',
         turn,
@@ -278,6 +287,7 @@ async function executeToolBatch(
       })
       results.push(toolResultBlock(call.id, outcome.result.content, Boolean(outcome.result.isError)))
     }
+    if (firstError !== undefined) throw firstError
   }
 
   return results

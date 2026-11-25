@@ -146,10 +146,14 @@ export interface BashToolOptions {
   readonly cwd?: string
   readonly env?: NodeJS.ProcessEnv
   readonly shell?: string
+  readonly maxOutputBytes?: number
 }
+
+const DEFAULT_MAX_BASH_BYTES = 4 * 1024 * 1024
 
 export function createBashTool(options: string | BashToolOptions = {}, name = 'bash'): Tool {
   const opts: BashToolOptions = typeof options === 'string' ? { cwd: options } : options
+  const maxBytes = opts.maxOutputBytes ?? DEFAULT_MAX_BASH_BYTES
   return {
     name,
     description: 'Execute a bash/sh command in the working directory and return combined stdout/stderr.',
@@ -169,8 +173,26 @@ export function createBashTool(options: string | BashToolOptions = {}, name = 'b
         })
 
         const chunks: Buffer[] = []
-        child.stdout?.on('data', (chunk: Buffer) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)))
-        child.stderr?.on('data', (chunk: Buffer) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)))
+        let capturedBytes = 0
+        let droppedBytes = 0
+        const onChunk = (chunk: Buffer) => {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+          const remaining = maxBytes - capturedBytes
+          if (remaining <= 0) {
+            droppedBytes += buf.length
+            return
+          }
+          if (buf.length <= remaining) {
+            chunks.push(buf)
+            capturedBytes += buf.length
+          } else {
+            chunks.push(buf.subarray(0, remaining))
+            capturedBytes += remaining
+            droppedBytes += buf.length - remaining
+          }
+        }
+        child.stdout?.on('data', onChunk)
+        child.stderr?.on('data', onChunk)
 
         let killedByAbort = false
         const killTree = () => {
@@ -197,7 +219,10 @@ export function createBashTool(options: string | BashToolOptions = {}, name = 'b
 
         child.on('close', (code, signal) => {
           ctx.signal.removeEventListener('abort', killTree)
-          const output = Buffer.concat(chunks).toString('utf8').trimEnd()
+          const rawOutput = Buffer.concat(chunks).toString('utf8').trimEnd()
+          const output = droppedBytes > 0
+            ? `${rawOutput}\n... [bash output capped at ${maxBytes} bytes; dropped ${droppedBytes} bytes]`
+            : rawOutput
           if (killedByAbort) {
             const reason = ctx.signal.reason instanceof Error ? ctx.signal.reason.message : 'Command aborted'
             resolve({ content: output ? `${output}\n[${reason}]` : `[${reason}]`, isError: true })

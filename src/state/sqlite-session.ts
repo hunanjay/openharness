@@ -26,6 +26,7 @@ interface SessionRow {
  */
 export class SqliteSessionPersistence implements SessionPersistence {
   private readonly db: DatabaseSync
+  private readonly cache = new Map<string, { title: string; messages: Message[]; updatedAt: number }>()
 
   constructor(dbPath: string) {
     if (dbPath !== ':memory:') {
@@ -59,6 +60,7 @@ export class SqliteSessionPersistence implements SessionPersistence {
     const now = Date.now()
     const existing = this.loadRaw(safeId)
     const resolvedTitle = title ?? existing?.title ?? deriveSessionTitle(messages)
+    const cloned = [...messages]
 
     this.db
       .prepare(
@@ -70,19 +72,31 @@ export class SqliteSessionPersistence implements SessionPersistence {
            message_count = excluded.message_count,
            updated_at = excluded.updated_at`,
       )
-      .run(safeId, resolvedTitle, JSON.stringify(messages), messages.length, now, now)
+      .run(safeId, resolvedTitle, JSON.stringify(cloned), cloned.length, now, now)
+    this.cache.set(safeId, { title: resolvedTitle, messages: cloned, updatedAt: now })
   }
 
   private loadRaw(sessionId: string): SessionSnapshot | undefined {
     const safeId = sanitizeSessionId(sessionId)
+    const cached = this.cache.get(safeId)
+    if (cached) {
+      return {
+        sessionId: safeId,
+        title: cached.title,
+        messages: cached.messages,
+        updatedAt: cached.updatedAt,
+      }
+    }
     const row = this.db
       .prepare('SELECT session_id, title, messages_json, updated_at FROM sessions WHERE session_id = ?')
       .get(safeId) as SessionRow | undefined
     if (!row) return undefined
+    const parsed = JSON.parse(row.messages_json) as Message[]
+    this.cache.set(safeId, { title: row.title, messages: parsed, updatedAt: row.updated_at })
     return {
       sessionId: row.session_id,
       title: row.title,
-      messages: JSON.parse(row.messages_json) as Message[],
+      messages: parsed,
       updatedAt: row.updated_at,
     }
   }
@@ -112,6 +126,7 @@ export class SqliteSessionPersistence implements SessionPersistence {
       this.db.prepare('DELETE FROM session_events WHERE session_id = ?').run(safeId)
       const info = this.db.prepare('DELETE FROM sessions WHERE session_id = ?').run(safeId)
       this.db.exec('COMMIT')
+      this.cache.delete(safeId)
       return Number(info.changes) > 0
     } catch (error) {
       this.db.exec('ROLLBACK')
@@ -151,6 +166,7 @@ export class SqliteSessionPersistence implements SessionPersistence {
     }
     this.db.exec('COMMIT')
     } catch (error) {
+      this.cache.delete(safeId)
       this.db.exec('ROLLBACK')
       throw error
     }

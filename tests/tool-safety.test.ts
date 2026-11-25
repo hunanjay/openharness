@@ -133,6 +133,11 @@ it('preserves CRLF line endings when editing CRLF files and terminates bash on t
 
     const timedOut = await registry.run('bash', { command: 'sleep 5' }, ctx)
     expect(timedOut).toMatchObject({ isError: true })
+
+    const cappedRegistry = new ToolRegistry().register(createBashTool({ cwd: dir, maxOutputBytes: 16 }))
+    const capped = await cappedRegistry.run('bash', { command: 'printf "0123456789abcdefghijklmnopqrstuvwxyz"' }, ctx)
+    expect(capped.content).toContain('0123456789abcdef')
+    expect(capped.content).toContain('bash output capped at 16 bytes; dropped 20 bytes')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
