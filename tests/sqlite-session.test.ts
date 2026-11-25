@@ -165,3 +165,73 @@ it('persists workspaces in SQLite and checks live directory status', async () =>
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+it('avoids full snapshot rewrites during mid-run events and remains consistent across separate DB connections', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'openharness-multiproc-'))
+  const dbPath = join(dir, 'sessions.db')
+  const writer = new SqliteSessionPersistence(dbPath)
+  const reader = new SqliteSessionPersistence(dbPath)
+  try {
+    const meta = { sessionId: 's-shared', runId: 'r1', provider: 'replay', model: '' }
+    writer.appendEvent({ ...meta, type: 'run/start', task: 'Multi-conn task', timestamp: 10 })
+    writer.appendEvent({
+      ...meta,
+      type: 'llm/response',
+      turn: 1,
+      stopReason: 'tool_use',
+      input: { system: '', messages: [] },
+      output: {
+        stopReason: 'tool_use',
+        content: [
+          { type: 'tool_use', id: 'c1', name: 'read', input: {} },
+          { type: 'tool_use', id: 'c2', name: 'read', input: {} },
+        ],
+      },
+      timestamp: 20,
+    })
+    writer.appendEvent({
+      ...meta,
+      type: 'tool/result',
+      turn: 1,
+      tool: 'read',
+      callId: 'c1',
+      input: {},
+      output: 'file-1',
+      isError: false,
+      durationMs: 1,
+      timestamp: 30,
+    })
+
+    const midSnap = reader.load('s-shared')!
+    expect(midSnap.messages).toHaveLength(3)
+    expect(midSnap.messages[2]?.content).toEqual([
+      { type: 'tool_result', toolUseId: 'c1', content: 'file-1' },
+      { type: 'tool_result', toolUseId: 'c2', content: expect.stringContaining('execution may have occurred'), isError: true },
+    ])
+
+    writer.appendEvent({
+      ...meta,
+      type: 'tool/result',
+      turn: 1,
+      tool: 'read',
+      callId: 'c2',
+      input: {},
+      output: 'file-2',
+      isError: false,
+      durationMs: 1,
+      timestamp: 40,
+    })
+    writer.appendEvent({ ...meta, type: 'run/end', reason: 'completed', turns: 1, timestamp: 50 })
+
+    const finalSnap = reader.load('s-shared')!
+    expect(finalSnap.messages[2]?.content).toEqual([
+      { type: 'tool_result', toolUseId: 'c1', content: 'file-1' },
+      { type: 'tool_result', toolUseId: 'c2', content: 'file-2' },
+    ])
+    expect(reader.list()[0]?.messageCount).toBe(3)
+  } finally {
+    writer.close()
+    reader.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

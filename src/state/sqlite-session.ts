@@ -19,6 +19,7 @@ interface SessionRow {
   messages_json: string
   message_count: number
   updated_at: number
+  snapshot_event_id?: number
 }
 
 /**
@@ -26,7 +27,6 @@ interface SessionRow {
  */
 export class SqliteSessionPersistence implements SessionPersistence {
   private readonly db: DatabaseSync
-  private readonly cache = new Map<string, { title: string; messages: Message[]; updatedAt: number }>()
 
   constructor(dbPath: string) {
     if (dbPath !== ':memory:') {
@@ -42,7 +42,8 @@ export class SqliteSessionPersistence implements SessionPersistence {
         messages_json TEXT NOT NULL,
         message_count INTEGER NOT NULL,
         created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
+        updated_at INTEGER NOT NULL,
+        snapshot_event_id INTEGER NOT NULL DEFAULT 0
       );
       CREATE INDEX IF NOT EXISTS idx_sessions_updated_at ON sessions(updated_at DESC);
       CREATE TABLE IF NOT EXISTS session_events (
@@ -53,6 +54,45 @@ export class SqliteSessionPersistence implements SessionPersistence {
       );
       CREATE INDEX IF NOT EXISTS idx_session_events_sid ON session_events(session_id, timestamp);
     `)
+    const cols = this.db.prepare('PRAGMA table_info(sessions)').all() as Array<{ name: string }>
+    if (!cols.some(c => c.name === 'snapshot_event_id')) {
+      this.db.exec('ALTER TABLE sessions ADD COLUMN snapshot_event_id INTEGER NOT NULL DEFAULT 0')
+      this.db.exec(`
+        UPDATE sessions
+        SET snapshot_event_id = COALESCE(
+          (SELECT MAX(id) FROM session_events WHERE session_events.session_id = sessions.session_id),
+          0
+        )
+      `)
+    }
+  }
+
+  private maxEventId(safeId: string): number {
+    const row = this.db
+      .prepare('SELECT COALESCE(MAX(id), 0) AS max_id FROM session_events WHERE session_id = ?')
+      .get(safeId) as { max_id: number } | undefined
+    return Number(row?.max_id ?? 0)
+  }
+
+  private writeSnapshot(
+    safeId: string,
+    messages: readonly Message[],
+    title: string,
+    now: number,
+    snapshotEventId: number,
+  ): void {
+    this.db
+      .prepare(
+        `INSERT INTO sessions (session_id, title, messages_json, message_count, created_at, updated_at, snapshot_event_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(session_id) DO UPDATE SET
+           title = excluded.title,
+           messages_json = excluded.messages_json,
+           message_count = excluded.message_count,
+           updated_at = excluded.updated_at,
+           snapshot_event_id = excluded.snapshot_event_id`,
+      )
+      .run(safeId, title, JSON.stringify(messages), messages.length, now, now, snapshotEventId)
   }
 
   save(sessionId: string, messages: readonly Message[], title?: string): void {
@@ -60,44 +100,30 @@ export class SqliteSessionPersistence implements SessionPersistence {
     const now = Date.now()
     const existing = this.loadRaw(safeId)
     const resolvedTitle = title ?? existing?.title ?? deriveSessionTitle(messages)
-    const cloned = [...messages]
-
-    this.db
-      .prepare(
-        `INSERT INTO sessions (session_id, title, messages_json, message_count, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT(session_id) DO UPDATE SET
-           title = excluded.title,
-           messages_json = excluded.messages_json,
-           message_count = excluded.message_count,
-           updated_at = excluded.updated_at`,
-      )
-      .run(safeId, resolvedTitle, JSON.stringify(cloned), cloned.length, now, now)
-    this.cache.set(safeId, { title: resolvedTitle, messages: cloned, updatedAt: now })
+    this.writeSnapshot(safeId, messages, resolvedTitle, now, this.maxEventId(safeId))
   }
 
   private loadRaw(sessionId: string): SessionSnapshot | undefined {
     const safeId = sanitizeSessionId(sessionId)
-    const cached = this.cache.get(safeId)
-    if (cached) {
-      return {
-        sessionId: safeId,
-        title: cached.title,
-        messages: cached.messages,
-        updatedAt: cached.updatedAt,
-      }
-    }
     const row = this.db
-      .prepare('SELECT session_id, title, messages_json, updated_at FROM sessions WHERE session_id = ?')
+      .prepare('SELECT session_id, title, messages_json, updated_at, snapshot_event_id FROM sessions WHERE session_id = ?')
       .get(safeId) as SessionRow | undefined
     if (!row) return undefined
-    const parsed = JSON.parse(row.messages_json) as Message[]
-    this.cache.set(safeId, { title: row.title, messages: parsed, updatedAt: row.updated_at })
+    let messages = JSON.parse(row.messages_json) as Message[]
+    let updatedAt = row.updated_at
+    const tailRows = this.db
+      .prepare('SELECT event_json, timestamp FROM session_events WHERE session_id = ? AND id > ? ORDER BY id ASC')
+      .all(safeId, row.snapshot_event_id ?? 0) as Array<{ event_json: string; timestamp: number }>
+    for (const r of tailRows) {
+      const ev = JSON.parse(r.event_json) as SessionEvent
+      messages = applySessionEvent(messages, ev)
+      if (r.timestamp > updatedAt) updatedAt = r.timestamp
+    }
     return {
       sessionId: row.session_id,
       title: row.title,
-      messages: parsed,
-      updatedAt: row.updated_at,
+      messages,
+      updatedAt,
     }
   }
 
@@ -126,7 +152,6 @@ export class SqliteSessionPersistence implements SessionPersistence {
       this.db.prepare('DELETE FROM session_events WHERE session_id = ?').run(safeId)
       const info = this.db.prepare('DELETE FROM sessions WHERE session_id = ?').run(safeId)
       this.db.exec('COMMIT')
-      this.cache.delete(safeId)
       return Number(info.changes) > 0
     } catch (error) {
       this.db.exec('ROLLBACK')
@@ -138,38 +163,69 @@ export class SqliteSessionPersistence implements SessionPersistence {
     const safeId = sanitizeSessionId(event.sessionId)
     this.db.exec('BEGIN IMMEDIATE')
     try {
-    this.db
-      .prepare('INSERT INTO session_events (session_id, event_json, timestamp) VALUES (?, ?, ?)')
-      .run(safeId, JSON.stringify(event), event.timestamp)
+      const insertInfo = this.db
+        .prepare('INSERT INTO session_events (session_id, event_json, timestamp) VALUES (?, ?, ?)')
+        .run(safeId, JSON.stringify(event), event.timestamp)
+      const eventId = Number(insertInfo.lastInsertRowid)
+      const now = Date.now()
 
-    const current = this.loadRaw(safeId)
-    const messages: Message[] = current ? [...current.messages] : []
-
-    if (event.type === 'run/start') {
-      messages.splice(0, messages.length, ...closePendingTools(messages))
-      messages.push(userText(event.task))
-      this.save(safeId, messages, current?.title)
-    } else if (event.type === 'llm/response') {
-      messages.push(assistantMessage(event.output.content))
-      this.save(safeId, messages, current?.title)
-    } else if (event.type === 'tool/result') {
-      const block: ToolResultBlock = toolResultBlock(event.callId, event.output, event.isError)
-      const last = messages[messages.length - 1]
-      if (last && last.role === 'user' && last.content.every(b => b.type === 'tool_result')) {
-        messages[messages.length - 1] = { role: 'user', content: [...last.content, block] }
-      } else {
-        messages.push({ role: 'user', content: [block] })
+      if (event.type === 'context/compact') {
+        const existingTitle = (
+          this.db.prepare('SELECT title FROM sessions WHERE session_id = ?').get(safeId) as { title: string } | undefined
+        )?.title
+        const resolvedTitle = existingTitle ?? deriveSessionTitle(event.messages)
+        this.writeSnapshot(safeId, event.messages, resolvedTitle, now, eventId)
+      } else if (event.type === 'run/end') {
+        const current = this.loadRaw(safeId)
+        if (current) {
+          this.writeSnapshot(safeId, current.messages, current.title ?? deriveSessionTitle(current.messages), now, eventId)
+        }
+      } else if (event.type === 'run/start') {
+        const meta = this.db
+          .prepare('SELECT title, message_count FROM sessions WHERE session_id = ?')
+          .get(safeId) as { title: string; message_count: number } | undefined
+        if (!meta) {
+          const title = deriveSessionTitle([userText(event.task)])
+          this.writeSnapshot(safeId, [], title, now, 0)
+          this.db.prepare('UPDATE sessions SET message_count = 1, updated_at = ? WHERE session_id = ?').run(now, safeId)
+        } else {
+          // Ensure any prior interrupted tool call is accounted for in message_count before adding the new user turn.
+          const current = this.loadRaw(safeId)!
+          this.writeSnapshot(safeId, current.messages, meta.title, now, eventId)
+        }
+      } else if (event.type === 'llm/response') {
+        this.db
+          .prepare('UPDATE sessions SET message_count = message_count + 1, updated_at = ? WHERE session_id = ?')
+          .run(now, safeId)
+      } else if (event.type === 'tool/result') {
+        const prev = this.db
+          .prepare('SELECT event_json FROM session_events WHERE session_id = ? AND id < ? ORDER BY id DESC LIMIT 1')
+          .get(safeId, eventId) as { event_json: string } | undefined
+        const prevType = prev ? (JSON.parse(prev.event_json) as SessionEvent).type : ''
+        const inc = prevType === 'tool/result' || prevType === 'tool/decision' || prevType === 'tool/start' || prevType === 'tool/error'
+          ? (this.hasToolResultInCurrentBatch(safeId, eventId) ? 0 : 1)
+          : 1
+        this.db
+          .prepare('UPDATE sessions SET message_count = message_count + ?, updated_at = ? WHERE session_id = ?')
+          .run(inc, now, safeId)
       }
-      this.save(safeId, messages, current?.title)
-    } else if (event.type === 'context/compact') {
-      this.save(safeId, [...event.messages], current?.title)
-    }
-    this.db.exec('COMMIT')
+      this.db.exec('COMMIT')
     } catch (error) {
-      this.cache.delete(safeId)
       this.db.exec('ROLLBACK')
       throw error
     }
+  }
+
+  private hasToolResultInCurrentBatch(safeId: string, beforeEventId: number): boolean {
+    const rows = this.db
+      .prepare('SELECT event_json FROM session_events WHERE session_id = ? AND id < ? ORDER BY id DESC')
+      .all(safeId, beforeEventId) as Array<{ event_json: string }>
+    for (const r of rows) {
+      const t = (JSON.parse(r.event_json) as SessionEvent).type
+      if (t === 'tool/result') return true
+      if (t === 'llm/response' || t === 'run/start' || t === 'context/compact') return false
+    }
+    return false
   }
 
   listTraces(): SessionEvent[] {
@@ -207,10 +263,10 @@ export class SqliteSessionPersistence implements SessionPersistence {
           const store = new SessionStore(join(sessionsDir, entry))
           const snap = store.load()
           if (!snap?.sessionId || this.load(snap.sessionId)) continue
-          this.save(snap.sessionId, snap.messages, snap.title)
           for (const ev of store.events()) {
             this.db.prepare('INSERT INTO session_events (session_id, event_json, timestamp) VALUES (?, ?, ?)').run(ev.sessionId, JSON.stringify(ev), ev.timestamp)
           }
+          this.save(snap.sessionId, snap.messages, snap.title)
           imported++
         } else {
           const raw = readFileSync(join(sessionsDir, entry), 'utf8')
@@ -229,6 +285,30 @@ export class SqliteSessionPersistence implements SessionPersistence {
   close(): void {
     this.db.close()
   }
+}
+
+function applySessionEvent(messages: readonly Message[], event: SessionEvent): Message[] {
+  if (event.type === 'run/start') {
+    return [...closePendingTools(messages), userText(event.task)]
+  }
+  if (event.type === 'llm/response') {
+    return [...messages, assistantMessage(event.output.content)]
+  }
+  if (event.type === 'tool/result') {
+    const next = [...messages]
+    const block: ToolResultBlock = toolResultBlock(event.callId, event.output, event.isError)
+    const last = next[next.length - 1]
+    if (last && last.role === 'user' && last.content.every(b => b.type === 'tool_result')) {
+      next[next.length - 1] = { role: 'user', content: [...last.content, block] }
+    } else {
+      next.push({ role: 'user', content: [block] })
+    }
+    return next
+  }
+  if (event.type === 'context/compact') {
+    return [...event.messages]
+  }
+  return [...messages]
 }
 
 /** Close unmatched calls in a recovered snapshot without assuming whether their side effects ran. */
