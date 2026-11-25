@@ -6,6 +6,7 @@ export type HarnessEvent =
   | { readonly type: 'run/start'; readonly task: string; readonly timestamp: number }
   | { readonly type: 'turn/start'; readonly turn: number; readonly timestamp: number }
   | { readonly type: 'llm/start'; readonly turn: number; readonly timestamp: number }
+  | { readonly type: 'llm/retry'; readonly turn: number; readonly attempt: number; readonly delayMs: number; readonly error: string; readonly timestamp: number }
   | { readonly type: 'llm/error'; readonly turn: number; readonly durationMs: number; readonly error: string; readonly timestamp: number }
   | { readonly type: 'llm/response'; readonly turn: number; readonly stopReason: string; readonly durationMs?: number; readonly input: { readonly system: string; readonly messages: readonly Message[] }; readonly output: Response; readonly timestamp: number }
   | { readonly type: 'tool/decision'; readonly turn: number; readonly tool: string; readonly verdict: 'allow' | 'ask' | 'deny'; readonly confirmed?: boolean; readonly timestamp: number }

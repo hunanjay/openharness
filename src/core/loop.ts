@@ -1,7 +1,7 @@
 import { buildSystemPrompt, type SystemPromptOptions } from '../context/builder.js'
-import { compactionInputBudget, measureInputTokens, maybeCompact, type CompactionOptions } from '../context/compaction.js'
+import { compactionInputBudget, measureInputTokens, maybeCompact, type CompactionOptions, type UsageCalibration } from '../context/compaction.js'
 import type { HarnessHooks } from '../extensions/hooks.js'
-import { runProvider, type LLMProvider } from '../providers/base.js'
+import { runProvider, type LLMProvider, type ProviderRetryOptions } from '../providers/base.js'
 import type { Policy } from '../safety/permissions.js'
 import type { SessionStoreHandle } from '../state/session.js'
 import type { ToolRegistry, ToolResult } from '../tools/base.js'
@@ -31,6 +31,7 @@ export interface RunOptions {
   readonly maxParallelToolCalls?: number
   readonly system?: SystemPromptOptions
   readonly compaction?: CompactionOptions
+  readonly retry?: ProviderRetryOptions
   readonly hooks?: HarnessHooks
   readonly ui?: HarnessUI
   readonly events?: EventBus
@@ -69,6 +70,7 @@ export async function run(options: RunOptions): Promise<RunResult> {
     ...event, sessionId: options.session!.id, runId, provider: options.provider.name, model: options.session!.model ?? '',
   }), true) : undefined
   let lastResponse: Response = { content: [], stopReason: 'end_turn' }
+  let lastUsage: UsageCalibration | undefined
   let turns = 0
   let started = false
   const runStartedAt = performance.now()
@@ -89,12 +91,24 @@ export async function run(options: RunOptions): Promise<RunResult> {
       ...options.system,
     })
     const beforeCount = messages.length
+    const retryConfig: ProviderRetryOptions = {
+      ...options.retry,
+      onRetry: info => {
+        options.retry?.onRetry?.(info)
+        events.emit({ type: 'llm/retry', turn, attempt: info.attempt, delayMs: info.delayMs, error: info.error, timestamp: Date.now() })
+      },
+    }
+    const compactionOpts: CompactionOptions = {
+      ...options.compaction,
+      ...(options.compaction?.lastUsage ?? lastUsage ? { lastUsage: options.compaction?.lastUsage ?? lastUsage! } : {}),
+      retry: options.compaction?.retry ?? retryConfig,
+    }
     let compacted: Message[]
     try {
-      compacted = await maybeCompact(messages, options.provider, system, options.compaction, signal, toolSchemas)
+      compacted = await maybeCompact(messages, options.provider, system, compactionOpts, signal, toolSchemas)
     } catch (error) {
       if (signal.aborted) throw error
-      const threshold = compactionInputBudget(options.provider, options.compaction)
+      const threshold = compactionInputBudget(options.provider, compactionOpts)
       let continued = false
       if (threshold !== undefined && options.provider.countInputTokens) {
         try {
@@ -109,6 +123,7 @@ export async function run(options: RunOptions): Promise<RunResult> {
     if (compacted.length !== messages.length || compacted.some((message, index) => message !== messages[index])) {
       events.emit({ type: 'context/compact', turn, beforeCount, afterCount: compacted.length, messages: compacted, timestamp: Date.now() })
       messages = compacted
+      lastUsage = undefined
     }
     const llmStartedAt = performance.now()
     events.emit({ type: 'llm/start', turn, timestamp: Date.now() })
@@ -119,7 +134,7 @@ export async function run(options: RunOptions): Promise<RunResult> {
         delta => {
           if (delta.type === 'text_delta') ui.onTextDelta?.(delta.text)
           else ui.onThinkingDelta?.(delta.text)
-        }, signal,
+        }, signal, retryConfig,
       )
     } catch (error) {
       events.emit({ type: 'llm/error', turn, durationMs: performance.now() - llmStartedAt, error: error instanceof Error ? error.message : String(error), timestamp: Date.now() })
@@ -130,6 +145,12 @@ export async function run(options: RunOptions): Promise<RunResult> {
     events.emit({ type: 'llm/response', turn, stopReason: resp.stopReason, durationMs: performance.now() - llmStartedAt, input: { system, messages: [...messages] }, output: resp, timestamp: Date.now() })
 
     messages.push(assistantMessage(resp.content))
+    if (resp.usage && resp.usage.inputTokens > 0) {
+      lastUsage = {
+        messageCount: messages.length,
+        totalTokens: resp.usage.inputTokens + Math.max(0, resp.usage.outputTokens),
+      }
+    }
 
     if (!streamed) {
       for (const block of resp.content) {

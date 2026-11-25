@@ -190,3 +190,40 @@ it('bridges tools from an oh-mcp gateway into ToolRegistry with schema validatio
     content: 'Issue #42: Open',
   })
 })
+
+it('supports read-only parallel glob and grep tools and argument-level RulePolicy', async () => {
+  const { RulePolicy } = await import('../src/safety/permissions.js')
+  const dir = mkdtempSync(join(tmpdir(), 'glob-grep-'))
+  try {
+    mkdirSync(join(dir, 'src'), { recursive: true })
+    writeFileSync(join(dir, 'src', 'app.ts'), 'export const greeting = "hello openharness"\nexport const version = 2\n')
+    writeFileSync(join(dir, 'README.md'), '# Project Docs\n')
+
+    const registry = new ToolRegistry()
+    for (const tool of createPiTools(dir)) registry.register(tool)
+    expect(registry.isParallel('glob')).toBe(true)
+    expect(registry.isParallel('grep')).toBe(true)
+
+    const ctx = { signal: new AbortController().signal }
+    const globRes = await registry.run('glob', { pattern: '*.ts' }, ctx)
+    expect(globRes.content).toBe('src/app.ts')
+
+    const grepRes = await registry.run('grep', { pattern: 'openharness', include: '*.ts' }, ctx)
+    expect(grepRes.content).toBe('src/app.ts:1: export const greeting = "hello openharness"')
+
+    const policy = new RulePolicy({
+      allow: ['read', 'glob', 'grep'],
+      allowBashPrefixes: ['git status', 'npm test'],
+      denyBashPrefixes: ['rm -rf', 'git push'],
+      defaultVerdict: 'ask',
+    })
+
+    expect(policy.check('glob', { pattern: '*.ts' })).toBe('allow')
+    expect(policy.check('bash', { command: 'git status -s' })).toBe('allow')
+    expect(policy.check('bash', { command: 'git status && rm -rf /' })).toBe('ask')
+    expect(policy.check('bash', { command: 'git push origin main' })).toBe('deny')
+    expect(policy.check('bash', { command: 'npm install' })).toBe('ask')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

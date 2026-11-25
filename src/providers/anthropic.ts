@@ -24,11 +24,20 @@ interface AnthropicResponse {
   }
 }
 
+function resolveAnthropicModelLimits(model: string, maxTokens: number): { contextWindow?: number; maxOutputTokens?: number } {
+  if (/^claude-(3|4|sonnet|opus|haiku)/i.test(model)) {
+    return { contextWindow: 200_000, maxOutputTokens: maxTokens }
+  }
+  return {}
+}
+
 /**
  * Anthropic Messages API provider (/v1/messages).
  */
 export class AnthropicProvider implements LLMProvider {
   readonly name = 'anthropic'
+  readonly contextWindow?: number
+  readonly maxOutputTokens?: number
   private readonly baseUrl: string
   private readonly apiVersion: string
   private readonly maxTokens: number
@@ -39,6 +48,9 @@ export class AnthropicProvider implements LLMProvider {
     this.apiVersion = config.apiVersion ?? '2023-06-01'
     this.maxTokens = config.maxTokens ?? 4096
     this.fetchImpl = config.fetchImpl ?? fetch
+    const limits = resolveAnthropicModelLimits(config.model, this.maxTokens)
+    if (limits.contextWindow !== undefined) this.contextWindow = limits.contextWindow
+    if (limits.maxOutputTokens !== undefined) this.maxOutputTokens = limits.maxOutputTokens
   }
 
   async complete(

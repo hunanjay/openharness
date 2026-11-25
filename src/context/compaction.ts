@@ -1,5 +1,12 @@
 import { userText, type Message } from '../core/messages.js'
-import type { LLMProvider, ToolSchema } from '../providers/base.js'
+import { completeWithRetry, type LLMProvider, type ProviderRetryOptions, type ToolSchema } from '../providers/base.js'
+
+export interface UsageCalibration {
+  /** Number of messages in the conversation when the last exact usage was recorded. */
+  readonly messageCount: number
+  /** Total tokens (inputTokens + outputTokens) at that turn. */
+  readonly totalTokens: number
+}
 
 export interface CompactionOptions {
   /** Compact when message count exceeds this threshold. Defaults to 24 when model limits are unknown. */
@@ -8,20 +15,51 @@ export interface CompactionOptions {
   readonly keepRecent?: number
   /** Input-token threshold; model limits and output headroom must be configured by the caller. */
   readonly maxInputTokens?: number
+  /** Optional usage calibration from the most recent LLM response in the same loop. */
+  readonly lastUsage?: UsageCalibration
+  /** Optional retry configuration for the summarization call. */
+  readonly retry?: ProviderRetryOptions
 }
 
 const SUMMARY_INSTRUCTION = `Summarize the preceding conversation so another assistant can continue the task.
 Preserve the user's goals and constraints, key findings, decisions and reasons, exact paths and identifiers, completed work, unresolved problems, and the next action. Incorporate any prior checkpoint and discard superseded information. Use concise sections and output only the summary; do not call tools.`
 
 /** Approximate request size, including the system prompt and tool schemas. */
-export function estimateInputTokens(system: string, messages: readonly Message[], tools: readonly ToolSchema[] = []): number {
+export function estimateInputTokens(
+  system: string,
+  messages: readonly Message[],
+  tools: readonly ToolSchema[] = [],
+  lastUsage?: UsageCalibration,
+): number {
+  if (
+    lastUsage &&
+    lastUsage.messageCount > 0 &&
+    lastUsage.messageCount <= messages.length &&
+    Number.isSafeInteger(lastUsage.totalTokens) &&
+    lastUsage.totalTokens > 0
+  ) {
+    const deltaMessages = messages.slice(lastUsage.messageCount)
+    const deltaTokens = deltaMessages.length > 0
+      ? Math.ceil(Buffer.byteLength(JSON.stringify(deltaMessages), 'utf8') / 3)
+      : 0
+    return lastUsage.totalTokens + deltaTokens
+  }
   // shortcut: byte count approximates tokens, use a provider-aware token meter when available.
   return Math.ceil(Buffer.byteLength(JSON.stringify({ system, messages, tools }), 'utf8') / 3)
 }
 
-/** Prefer a provider's exact request count; otherwise use an approximate size estimate. */
-export async function measureInputTokens(provider: LLMProvider, system: string, messages: readonly Message[], tools: readonly ToolSchema[] = [], signal?: AbortSignal): Promise<{ tokens: number; exact: boolean }> {
-  if (!provider.countInputTokens) return { tokens: estimateInputTokens(system, messages, tools), exact: false }
+/** Prefer a provider's exact request count; otherwise use a usage-calibrated or byte-based estimate. */
+export async function measureInputTokens(
+  provider: LLMProvider,
+  system: string,
+  messages: readonly Message[],
+  tools: readonly ToolSchema[] = [],
+  signal?: AbortSignal,
+  lastUsage?: UsageCalibration,
+): Promise<{ tokens: number; exact: boolean }> {
+  if (!provider.countInputTokens) {
+    return { tokens: estimateInputTokens(system, messages, tools, lastUsage), exact: false }
+  }
   const count = await provider.countInputTokens(system, messages, tools, signal)
   const measurement = typeof count === 'number' ? { tokens: count, exact: true } : count
   if (!measurement || !Number.isSafeInteger(measurement.tokens) || measurement.tokens < 0 || typeof measurement.exact !== 'boolean') throw new Error('Provider returned an invalid input token count')
@@ -62,8 +100,9 @@ export async function maybeCompact(
       keepRecent++
     }
   }
-  const overBudget = async (input: readonly Message[]) => budget !== undefined && (await measureInputTokens(provider, system, input, tools, signal)).tokens > budget
-  const initiallyOverBudget = await overBudget(messages)
+  const overBudget = async (input: readonly Message[], calibration?: UsageCalibration) =>
+    budget !== undefined && (await measureInputTokens(provider, system, input, tools, signal, calibration)).tokens > budget
+  const initiallyOverBudget = await overBudget(messages, options.lastUsage)
   if (messages.length <= maxMessages && !initiallyOverBudget) return [...messages]
   if (keepRecent < 1 || messages.length <= keepRecent) {
     if (initiallyOverBudget) throw new Error('Context compaction failed: request exceeds the configured input budget and no safe history can be compacted')
@@ -89,7 +128,7 @@ export async function maybeCompact(
 
   const older = messages.slice(0, splitAt)
   signal?.throwIfAborted()
-  const result = await provider.complete(system, [...older, userText(SUMMARY_INSTRUCTION)], [], signal)
+  const result = await completeWithRetry(provider, system, [...older, userText(SUMMARY_INSTRUCTION)], [], signal, options.retry)
   signal?.throwIfAborted()
   const summary = result.content.filter(block => block.type === 'text').map(block => block.text).join('\n').trim()
   if (result.stopReason !== 'end_turn' || !summary || result.content.some(block => block.type === 'tool_use')) throw new Error('Context compaction failed: the summary was incomplete or empty')
@@ -101,7 +140,8 @@ export async function maybeCompact(
   const compacted = [checkpoint, ...messages.slice(splitAt)]
   if (await overBudget(compacted)) {
     if (splitAt === 1) throw new Error('Context compaction failed: the retained context exceeds the configured input budget')
-    return maybeCompact(compacted, provider, system, options, signal, tools)
+    const { lastUsage: _discard, ...restOpts } = options
+    return maybeCompact(compacted, provider, system, restOpts, signal, tools)
   }
   return compacted
 }

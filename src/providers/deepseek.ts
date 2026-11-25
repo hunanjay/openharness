@@ -42,9 +42,14 @@ export class DeepSeekProvider implements LLMProvider {
   constructor(private readonly config: DeepSeekProviderConfig) {
     this.baseUrl = (config.baseUrl ?? 'https://api.deepseek.com/anthropic').replace(/\/+$/, '')
     this.maxTokens = config.maxTokens ?? 8192
-    if ((config.model === 'deepseek-flash' || config.model === 'deepseek-v4-pro') && (!config.baseUrl || this.baseUrl === 'https://api.deepseek.com/anthropic')) {
-      this.contextWindow = 1_048_576
-      this.maxOutputTokens = this.maxTokens
+    if (!config.baseUrl || this.baseUrl === 'https://api.deepseek.com/anthropic') {
+      if (config.model === 'deepseek-flash' || config.model === 'deepseek-v4-pro') {
+        this.contextWindow = 1_048_576
+        this.maxOutputTokens = this.maxTokens
+      } else if (config.model === 'deepseek-chat' || config.model === 'deepseek-reasoner') {
+        this.contextWindow = 128_000
+        this.maxOutputTokens = this.maxTokens
+      }
     }
     this.fetchImpl = config.fetchImpl ?? fetch
   }

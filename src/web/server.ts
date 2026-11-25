@@ -17,7 +17,7 @@ import { rewindMessagesToUserTurn, sanitizeSessionId, type SessionPersistence } 
 import { SqliteSessionPersistence } from '../state/sqlite-session.js'
 import { WorkspaceStore } from '../state/workspaces.js'
 import { ToolRegistry } from '../tools/base.js'
-import { createBashTool, createEditFileTool, createEditTool, createLocalWorkspace, createPiTools, createReadFileTool, createReadTool, createWriteFileTool, createWriteTool } from '../tools/fs.js'
+import { createBashTool, createEditFileTool, createEditTool, createGlobTool, createGrepTool, createLocalWorkspace, createPiTools, createReadFileTool, createReadTool, createWriteFileTool, createWriteTool } from '../tools/fs.js'
 import { McpGatewayClient, type McpExposureMode, type McpGatewayServerRegistration } from '../tools/mcp.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -360,7 +360,7 @@ export function createHarnessServer(sessionDb: SessionPersistence = getDefaultSe
         originalName: t.name,
         mode: 'eager' as const,
         enabled: true,
-        policy: t.name === 'read' ? ('allow' as const) : ('ask' as const),
+        policy: t.name === 'read' || t.name === 'glob' || t.name === 'grep' ? ('allow' as const) : ('ask' as const),
         description: t.description,
         inputSchema: t.inputSchema,
         callCount: 0,
@@ -651,6 +651,8 @@ export function createHarnessServer(sessionDb: SessionPersistence = getDefaultSe
       const resolvedPolicy: Record<string, PolicyVerdict | undefined> = {
         ...rawPolicy,
         read: rawPolicy.read ?? rawPolicy.read_file,
+        glob: rawPolicy.glob ?? rawPolicy.read ?? rawPolicy.read_file ?? 'allow',
+        grep: rawPolicy.grep ?? rawPolicy.read ?? rawPolicy.read_file ?? 'allow',
         write: rawPolicy.write ?? rawPolicy.write_file,
         edit: rawPolicy.edit ?? rawPolicy.edit_file ?? rawPolicy.write ?? rawPolicy.write_file,
         bash: rawPolicy.bash,
@@ -670,14 +672,21 @@ export function createHarnessServer(sessionDb: SessionPersistence = getDefaultSe
         .register(createWriteTool(workspace))
         .register(createEditTool(workspace))
         .register(createBashTool({ cwd: activeRunWorkspaceDir }))
+        .register(createGlobTool(activeRunWorkspaceDir))
+        .register(createGrepTool(activeRunWorkspaceDir))
         .register(createReadFileTool(workspace))
         .register(createWriteFileTool(workspace))
         .register(createEditFileTool(workspace))
 
       try {
         const mcpClient = new McpGatewayClient({ baseUrl: mcpGatewayUrl })
-        for (const mcpTool of await mcpClient.listTools(controller.signal)) {
-          tools.register(mcpTool)
+        const descriptors = await mcpClient.listToolDescriptors({ signal: controller.signal })
+        for (const desc of descriptors) {
+          tools.register(mcpClient.createTool(desc))
+          if (rawPolicy[desc.name] === undefined) {
+            if (desc.policy === 'allow') allow.push(desc.name)
+            else if (desc.policy === 'deny') deny.push(desc.name)
+          }
         }
       } catch {
         // Proceed with built-in tools if oh-mcp gateway is offline.

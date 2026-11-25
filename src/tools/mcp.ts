@@ -36,6 +36,7 @@ export interface McpGatewayToolDescriptor {
   readonly server?: string
   readonly originalName?: string
   readonly mode?: McpExposureMode
+  readonly policy?: 'allow' | 'ask' | 'deny'
   readonly description: string
   readonly inputSchema: Record<string, unknown>
 }

@@ -323,3 +323,34 @@ it('preserves completed sibling tool results when another parallel tool throws i
   expect(toolResults[0]).toMatchObject({ type: 'tool/result', callId: 'c1', output: 'sibling-completed' })
   expect(events.history.some(e => e.type === 'tool/error' && e.callId === 'c2')).toBe(true)
 })
+
+it('automatically retries transient 429/5xx provider errors with exponential backoff and emits llm/retry events', async () => {
+  let attempts = 0
+  const events = new EventBus()
+  const flakyProvider = {
+    name: 'flaky',
+    async complete() {
+      attempts++
+      if (attempts < 3) {
+        throw new Error('deepseek API error (429): rate limit exceeded')
+      }
+      return { stopReason: 'end_turn' as const, content: [{ type: 'text' as const, text: 'recovered after retry' }] }
+    },
+  }
+
+  const res = await run({
+    task: 'test retry',
+    provider: flakyProvider,
+    tools: new ToolRegistry(),
+    policy: new RulePolicy(),
+    events,
+    retry: { maxRetries: 2, baseDelayMs: 5 },
+  })
+
+  expect(res.reason).toBe('completed')
+  expect(attempts).toBe(3)
+  const retryEvents = events.history.filter(e => e.type === 'llm/retry')
+  expect(retryEvents).toHaveLength(2)
+  expect(retryEvents[0]).toMatchObject({ type: 'llm/retry', turn: 1, attempt: 1, delayMs: 5 })
+  expect(retryEvents[1]).toMatchObject({ type: 'llm/retry', turn: 1, attempt: 2, delayMs: 10 })
+})

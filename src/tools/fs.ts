@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { readFileSync, writeFileSync, mkdirSync, readdirSync, lstatSync } from 'node:fs'
+import { dirname, join, relative, sep } from 'node:path'
 import { PathSandbox } from '../safety/sandbox.js'
 import type { Tool, ToolContext, ToolResult } from './base.js'
 
@@ -60,6 +60,162 @@ const bashSchema = {
   },
   required: ['command'],
   additionalProperties: false,
+}
+
+const globSchema = {
+  type: 'object',
+  properties: {
+    pattern: { type: 'string', minLength: 1, description: 'Glob or substring pattern to match relative file paths (e.g. "src/**/*.ts" or "*.json")' },
+    path: { type: 'string', description: 'Optional relative subdirectory to search within' },
+    limit: { type: 'integer', minimum: 1, description: 'Maximum number of matching file paths to return (default 100)' },
+  },
+  required: ['pattern'],
+  additionalProperties: false,
+}
+
+const grepSchema = {
+  type: 'object',
+  properties: {
+    pattern: { type: 'string', minLength: 1, description: 'Regular expression or literal pattern to search for in file contents' },
+    path: { type: 'string', description: 'Optional relative file or subdirectory to search within' },
+    include: { type: 'string', description: 'Optional file glob filter (e.g. "*.ts")' },
+    ignoreCase: { type: 'boolean', description: 'Case-insensitive search (default false)' },
+    limit: { type: 'integer', minimum: 1, description: 'Maximum number of matching lines to return (default 100)' },
+  },
+  required: ['pattern'],
+  additionalProperties: false,
+}
+
+const IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', '.openharness', '.oh-mcp'])
+
+function globToRegExp(glob: string): RegExp {
+  const normalized = glob.replace(/\\/g, '/')
+  let regex = '^'
+  for (let i = 0; i < normalized.length; i++) {
+    const c = normalized[i]!
+    if (c === '*') {
+      if (normalized[i + 1] === '*') {
+        if (normalized[i + 2] === '/') {
+          regex += '(?:.+/)?'
+          i += 2
+        } else {
+          regex += '.*'
+          i++
+        }
+      } else {
+        regex += '[^/]*'
+      }
+    } else if (c === '?') {
+      regex += '[^/]'
+    } else if ('+()^$.{}|[]\\'.includes(c)) {
+      regex += `\\${c}`
+    } else {
+      regex += c
+    }
+  }
+  regex += '$'
+  return new RegExp(regex)
+}
+
+function walkWorkspaceFiles(sandbox: PathSandbox, subPath = '.', maxFiles = 5000): string[] {
+  const startDir = sandbox.resolveSafe(subPath)
+  const stat = lstatSync(startDir)
+  if (stat.isFile()) {
+    return [relative(sandbox.root, startDir).split(sep).join('/')]
+  }
+  const results: string[] = []
+  const visit = (dir: string) => {
+    if (results.length >= maxFiles) return
+    let entries
+    try {
+      entries = readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      if (results.length >= maxFiles) break
+      if (IGNORED_DIRS.has(entry.name)) continue
+      const full = join(dir, entry.name)
+      try {
+        const safe = sandbox.resolveSafe(relative(sandbox.root, full))
+        const lstat = lstatSync(safe)
+        if (lstat.isDirectory()) {
+          visit(safe)
+        } else if (lstat.isFile()) {
+          results.push(relative(sandbox.root, safe).split(sep).join('/'))
+        }
+      } catch {
+        // Skip symlinks or entries escaping sandbox
+      }
+    }
+  }
+  visit(startDir)
+  return results.sort()
+}
+
+export function createGlobTool(cwd: string, name = 'glob'): Tool {
+  const sandbox = new PathSandbox(cwd)
+  return {
+    name,
+    description: 'Find files by glob pattern within the working directory (read-only, parallel-safe).',
+    inputSchema: globSchema,
+    parallel: true,
+    run(args) {
+      const pattern = String(args['pattern'] ?? '').trim()
+      const subPath = typeof args['path'] === 'string' && args['path'].trim() ? args['path'].trim() : '.'
+      const limit = typeof args['limit'] === 'number' ? args['limit'] : 100
+      const files = walkWorkspaceFiles(sandbox, subPath)
+      const hasGlobMeta = /[*?]/.test(pattern)
+      const matcher = hasGlobMeta
+        ? globToRegExp(pattern.includes('/') ? pattern : `**/${pattern}`)
+        : undefined
+      const matched = files.filter(f => (matcher ? matcher.test(f) : f.includes(pattern))).slice(0, limit)
+      return { content: matched.length > 0 ? matched.join('\n') : '(no matching files)' }
+    },
+  }
+}
+
+export function createGrepTool(cwd: string, name = 'grep'): Tool {
+  const sandbox = new PathSandbox(cwd)
+  return {
+    name,
+    description: 'Search file contents by regular expression within the working directory (read-only, parallel-safe).',
+    inputSchema: grepSchema,
+    parallel: true,
+    run(args) {
+      const pattern = String(args['pattern'] ?? '')
+      const subPath = typeof args['path'] === 'string' && args['path'].trim() ? args['path'].trim() : '.'
+      const include = typeof args['include'] === 'string' && args['include'].trim() ? args['include'].trim() : undefined
+      const ignoreCase = Boolean(args['ignoreCase'])
+      const limit = typeof args['limit'] === 'number' ? args['limit'] : 100
+      const regex = new RegExp(pattern, ignoreCase ? 'i' : '')
+      const includeMatcher = include ? globToRegExp(include.includes('/') ? include : `**/${include}`) : undefined
+
+      const files = walkWorkspaceFiles(sandbox, subPath)
+      const matches: string[] = []
+
+      for (const relFile of files) {
+        if (matches.length >= limit) break
+        if (includeMatcher && !includeMatcher.test(relFile)) continue
+        let raw: string
+        try {
+          const buf = readFileSync(sandbox.resolveSafe(relFile))
+          if (buf.subarray(0, 512).includes(0)) continue
+          raw = buf.toString('utf8')
+        } catch {
+          continue
+        }
+        const lines = raw.split(/\r?\n/)
+        for (let i = 0; i < lines.length; i++) {
+          if (regex.test(lines[i]!)) {
+            matches.push(`${relFile}:${i + 1}: ${lines[i]!}`)
+            if (matches.length >= limit) break
+          }
+        }
+      }
+      return { content: matches.length > 0 ? matches.join('\n') : '(no matches)' }
+    },
+  }
 }
 
 function sliceLines(raw: string, offset?: number, limit?: number): string {
@@ -240,16 +396,20 @@ export function createBashTool(options: string | BashToolOptions = {}, name = 'b
   }
 }
 
-/** Register the 4 pi-style core tools (read, write, edit, bash) for a local directory or custom workspace. */
+/** Register the core Pi-style tools (read, write, edit, bash, plus read-only glob & grep when a local directory is available). */
 export function createPiTools(cwdOrWorkspace: string | Workspace, bashCwd?: string): Tool[] {
   const workspace = typeof cwdOrWorkspace === 'string' ? createLocalWorkspace(cwdOrWorkspace) : cwdOrWorkspace
   const dir = typeof cwdOrWorkspace === 'string' ? cwdOrWorkspace : bashCwd
-  return [
+  const base: Tool[] = [
     createReadTool(workspace),
     createWriteTool(workspace),
     createEditTool(workspace),
     createBashTool(dir ? { cwd: dir } : {}),
   ]
+  if (dir) {
+    base.push(createGlobTool(dir), createGrepTool(dir))
+  }
+  return base
 }
 
 export function createReadFileTool(workspace: Workspace): Tool {

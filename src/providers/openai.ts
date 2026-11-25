@@ -74,9 +74,24 @@ export class OpenAICompatibleProvider implements LLMProvider {
     }
     this.baseUrl = resolvedBase.replace(/\/+$/, '')
     this.fetchImpl = config.fetchImpl ?? fetch
-    if (config.vendor === 'deepseek' && this.baseUrl === OPENAI_COMPATIBLE_BASE_URLS.deepseek && (config.model === 'deepseek-flash' || config.model === 'deepseek-v4-pro')) {
-      this.contextWindow = 1_048_576
-      this.maxOutputTokens = config.maxTokens ?? 256_000
+    if (config.vendor === 'deepseek' && this.baseUrl === OPENAI_COMPATIBLE_BASE_URLS.deepseek) {
+      if (config.model === 'deepseek-flash' || config.model === 'deepseek-v4-pro') {
+        this.contextWindow = 1_048_576
+        this.maxOutputTokens = config.maxTokens ?? 256_000
+      } else if (config.model === 'deepseek-chat' || config.model === 'deepseek-reasoner') {
+        this.contextWindow = 128_000
+        this.maxOutputTokens = config.maxTokens ?? 8_192
+      }
+    } else if (config.vendor === 'openai' && this.baseUrl === OPENAI_COMPATIBLE_BASE_URLS.openai) {
+      if (/^(gpt-4o|gpt-4\.1|o1|o3|o4)/i.test(config.model)) {
+        this.contextWindow = 128_000
+        this.maxOutputTokens = config.maxTokens ?? 16_384
+      }
+    } else if (config.vendor === 'qwen' && this.baseUrl === OPENAI_COMPATIBLE_BASE_URLS.qwen) {
+      if (/^qwen-(plus|max|turbo|coder)/i.test(config.model)) {
+        this.contextWindow = 131_072
+        this.maxOutputTokens = config.maxTokens ?? 8_192
+      }
     }
     if (config.vendor === 'volcengine' && this.baseUrl === OPENAI_COMPATIBLE_BASE_URLS.volcengine) {
       this.countInputTokens = async (system, messages, tools, signal) => {

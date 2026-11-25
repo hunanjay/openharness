@@ -155,3 +155,43 @@ it('keeps the recent token tail when pressure triggers automatic compaction', as
   expect(compacted.slice(1)).toEqual(messages.slice(1))
   expect(provider.calls).toHaveLength(1)
 })
+
+it('calibrates input token estimation from the previous turn response usage', async () => {
+  const { run } = await import('../src/core/loop.js')
+  const { ToolRegistry } = await import('../src/tools/base.js')
+  const { RulePolicy } = await import('../src/safety/permissions.js')
+  const { EventBus } = await import('../src/core/events.js')
+
+  const provider = new ReplayProvider([
+    {
+      stopReason: 'tool_use',
+      // Small byte size, but provider reports high real token usage (4500 input + 600 output = 5100 > 5000 budget)
+      usage: { inputTokens: 4500, outputTokens: 600 },
+      content: [{ type: 'tool_use', id: 'c1', name: 'ping', input: {} }],
+    },
+    summary,
+    {
+      stopReason: 'end_turn',
+      content: [{ type: 'text', text: 'finished after usage-triggered compaction' }],
+    },
+  ])
+  const tools = new ToolRegistry().register({
+    name: 'ping',
+    description: '',
+    inputSchema: {},
+    run: () => ({ content: 'pong' }),
+  })
+  const events = new EventBus()
+
+  const res = await run({
+    task: 'Initial goal with enough text so that a concise summary checkpoint reduces total size. '.repeat(3),
+    provider,
+    tools,
+    policy: new RulePolicy({ defaultVerdict: 'allow' }),
+    events,
+    compaction: { maxMessages: 100, keepRecent: 2, maxInputTokens: 5000 },
+  })
+
+  expect(res.reason).toBe('completed')
+  expect(events.history.some(e => e.type === 'context/compact')).toBe(true)
+})
