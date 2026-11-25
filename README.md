@@ -1,93 +1,177 @@
+<div align="center">
+
 # OpenHarness
 
-A minimal, thin-core TypeScript **Agent Harness**.
+### A minimal, thin-core, event-sourced TypeScript Agent Harness.
+
+Turn loop, KV-cache-friendly context engineering, bounded parallel tool execution, crash-safe SQLite recovery, and a tricolor Web Control Plane.
+
+[English](README.md) · [中文文档](README.zh.md)
+
+[![TypeScript](https://img.shields.io/badge/TypeScript-5.8-1C1917?style=flat-square)](tsconfig.json)
+[![Node.js](https://img.shields.io/badge/Node.js-22%2B-B4652E?style=flat-square)](package.json)
+[![Runtime Deps](https://img.shields.io/badge/Runtime_Deps-1_(ajv)-1C1917?style=flat-square)](package.json)
+[![Companion](https://img.shields.io/badge/MCP_Gateway-oh--mcp-B4652E?style=flat-square)](https://github.com/hunanjay/oh-mcp)
+
+</div>
+
+---
+
+## Why OpenHarness?
+
+Most agent frameworks drown in abstractions before you ship a single reliable tool call. **OpenHarness** keeps the core loop under 250 lines while solving the hard engineering edges that break real-world agents:
+
+- **Thin Core, Honest Failure Semantics** — Distinguishes `completed`, `max_turns`, `max_tokens`, `stopped`, and `failed`. Truncated tool calls are never executed; timed-out tools wait cooperatively and warn about possible side effects.
+- **Crash-Safe Event Sourcing** — Every `run/start`, `llm/response`, `tool/result`, `context/compact`, and `run/end` is committed to SQLite (or JSONL) in a single transaction. On recovery, interrupted `tool_use` calls receive synthetic error results in model-call order so sessions always resume cleanly.
+- **KV-Cache-Friendly Context Engineering** — Static `basePrompt`, ordered `sections`, and `memoryFiles` stay at the prefix; dynamic `runtime_context` (`current_datetime`, `timezone`) is appended at the very end without leaking internal `session_id` metadata.
+- **Tool-Balanced Compaction** — Summarizes older history prefixes without ever splitting a `tool_use` from its `tool_result`, triggered by message count or provider token budgets.
+- **Pi-Style Core Primitives + Bounded Concurrency** — Built-in `read` (with `offset`/`limit`), `write`, `edit` (unique match + CRLF preservation), and `bash` (process-group cleanup). Read-only tools run concurrently in a bounded rolling pool (`maxParallelToolCalls`), while side-effect tools act as serial barriers.
+- **Dual Run Modes & Workspace Binding** — Switch between `ask_for_approve` (HITL approval + `RulePolicy`) and `full_access` per run, and bind local project directories as persistent SQLite-tracked workspaces.
+- **Seamless MCP Gateway Integration** — Connects to [**oh-mcp**](https://github.com/hunanjay/oh-mcp) via a ~75-line `McpGatewayClient`, bringing external `stdio` and `Streamable HTTP` MCP tools directly into `ToolRegistry`, `Policy`, HITL, and Traces.
+
+---
+
+## Architecture
+
+```text
+  User / Web UI (http://127.0.0.1:3090)
+         │
+         ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │                      Core Loop (src/core/loop.ts)                   │
+  │  buildSystemPrompt ─► maybeCompact ─► runProvider (SSE / Complete)  │
+  │          ▲                                       │                  │
+  │          │         ┌─────────────────────────────▼───────────────┐  │
+  │          └─────────┤  executeToolBatch (Rolling Pool + Barrier)  │  │
+  │                    └────────┬──────────────────────────┬─────────┘  │
+  └─────────────────────────────┼──────────────────────────┼────────────┘
+                                │                          │
+                 ┌──────────────▼─────────┐      ┌─────────▼──────────────┐
+                 │  Built-in Pi Tools     │      │  McpGatewayClient      │
+                 │  read · write · edit   │      │  (src/tools/mcp.ts)    │
+                 │  bash (PathSandbox)    │      └─────────┬──────────────┘
+                 └────────────────────────┘                │ HTTP REST
+                                                           ▼
+                                                ┌─────────────────────────┐
+                                                │  oh-mcp Gateway (:4090) │
+                                                │  stdio / Streamable HTTP│
+                                                └─────────────────────────┘
+```
+
+---
 
 ## Directory Structure
 
 ```text
 src/
 ├── core/
-│   ├── loop.ts          # Thin agent main loop (turn, policy, hooks, compaction)
-│   ├── messages.ts      # Message / ContentBlock / Response types
-│   └── events.ts        # EventBus + JSONL trace logging
+│   ├── loop.ts             # Thin agent loop, run modes (full_access / ask_for_approve), parallel tool batcher
+│   ├── messages.ts         # Message / ContentBlock / Response types & strict text-only assertions
+│   └── events.ts           # EventBus + JSONL trace logging
 ├── providers/
-│   ├── base.ts          # LLMProvider interface
-│   └── replay.ts        # Keyless ReplayProvider for deterministic tests
+│   ├── base.ts             # LLMProvider contract + runProvider streaming wrapper
+│   ├── anthropic.ts        # Anthropic Messages API (/v1/messages)
+│   ├── deepseek.ts         # DeepSeek Native Messages API (thinking blocks & effort control)
+│   ├── openai.ts           # OpenAI-compatible (OpenAI / DeepSeek / Volcengine Ark / Qwen)
+│   └── replay.ts           # Keyless deterministic ReplayProvider for offline tests
 ├── tools/
-│   ├── base.ts          # Tool interface + ToolRegistry (timeout, truncation, spill)
-│   └── fs.ts            # Sandboxed read_file / write_file tools
+│   ├── base.ts             # ToolRegistry (Ajv schema validation, cooperative timeout, truncation & spill)
+│   ├── fs.ts               # Pi-style tools: read, write, edit, bash + Workspace abstraction
+│   └── mcp.ts              # Thin McpGatewayClient bridging oh-mcp into ToolRegistry
 ├── context/
-│   ├── builder.ts       # System prompt assembly + memory file injection
-│   └── compaction.ts    # History compaction (maybeCompact)
+│   ├── builder.ts          # Ordered system prompt assembly + trailing runtime_context JSON
+│   └── compaction.ts       # Tool-balanced prefix compaction + provider token budgets
 ├── safety/
-│   ├── permissions.ts   # Policy interface + RulePolicy (allow / ask / deny)
-│   └── sandbox.ts       # PathSandbox (cwd confinement)
-├── extensions/
-│   └── hooks.ts         # preTool / postTool / onStop hooks
+│   ├── permissions.ts      # Policy interface + RulePolicy (allow / ask / deny)
+│   └── sandbox.ts          # PathSandbox (lexical + realpath symlink confinement)
 ├── state/
-│   └── session.ts       # SessionStore persistence for resume
-├── ui/
-│   └── cli.ts           # HarnessUI confirmation / output interface
-└── index.ts             # Public exports
+│   ├── session.ts          # SessionPersistence contract + JSONL SessionStore
+│   ├── sqlite-session.ts   # Transactional SQLite session & trace persistence (node:sqlite)
+│   ├── workspaces.ts       # SQLite workspace registry (local directory binding & live status)
+│   └── credentials.ts      # Local API key store (0600 permissions + env fallback + masking)
+└── web/
+    └── server.ts           # Local HTTP + SSE server, HITL approval, MCP Control Plane proxy
+web/                        # React + Vite + Tailwind Web Console (Tricolor Guinea Pig theme)
 ```
+
+---
 
 ## Quick Start
 
+> **Requires:** Node.js 22+ (uses built-in `node:sqlite`)
+
 ```sh
+# 1. Install dependencies
 npm install
+npm --prefix web install
+
+# 2. Typecheck & run all 11 test suites
 npm run typecheck
 npm test
+
+# 3. Build backend & web UI
+npm run build
+npm run build:web
+
+# 4. Start OpenHarness Web Console (http://127.0.0.1:3090)
+npm run web
 ```
 
-## System prompts
+To use external MCP servers alongside OpenHarness, start [**oh-mcp**](https://github.com/hunanjay/oh-mcp) in parallel on port `4090`:
 
-Pass `system` to `run()` to configure the base prompt and ordered sections:
-
-```ts
-system: {
-  basePrompt: 'You are a coding assistant.',
-  includeRuntimeContext: true,
-  variables: { language: 'Chinese' },
-  sections: [
-    { name: 'language', order: 10, text: 'Respond in {{language}}.' },
-    { name: 'provider', order: 20, text: context => `Provider: ${context.provider}` },
-  ],
-  memoryFiles: ['AGENTS.md'],
-}
+```sh
+cd ../oh-mcp && npm start
 ```
 
-Sections are sorted by order and then name and evaluated before each model request. `cwd`, `provider`, `model`, and explicitly supplied variables are available for interpolation; unknown variables and duplicate section names cause an error. Set `interpolate: false` for literal section text. Memory files are explicitly selected, read as literal text, and must come from trusted configuration; they are not automatically discovered or sandboxed. The actual assembled prompt is included in each recorded LLM response event.
+---
 
-## Core tools (pi-style)
-
-OpenHarness provides the four core pi-agent tools (`read`, `write`, `edit`, `bash`). Bind file tools (`read`, `write`, `edit`) to a workspace when registering them, or use `createPiTools(cwd)` to register all four:
+## Embedded Usage
 
 ```ts
-const workspace = createLocalWorkspace('/path/to/workspace')
+import {
+  DeepSeekProvider,
+  McpGatewayClient,
+  RulePolicy,
+  ToolRegistry,
+  createPiTools,
+  run,
+} from 'openharness'
+
 const tools = new ToolRegistry()
-  .register(createReadTool(workspace))
-  .register(createWriteTool(workspace))
-  .register(createEditTool(workspace))
-  .register(createBashTool({ cwd: '/path/to/workspace' }))
+for (const tool of createPiTools('/path/to/workspace')) {
+  tools.register(tool)
+}
+
+// Optional: mount external tools from oh-mcp gateway
+const gateway = new McpGatewayClient({ baseUrl: 'http://127.0.0.1:4090' })
+for (const tool of await gateway.listTools()) {
+  tools.register(tool)
+}
+
+const result = await run({
+  task: 'Inspect README.md and summarize the architecture.',
+  cwd: '/path/to/workspace',
+  provider: new DeepSeekProvider({
+    apiKey: process.env.DEEPSEEK_API_KEY!,
+    model: 'deepseek-flash',
+    thinking: true,
+  }),
+  tools,
+  policy: new RulePolicy({ allow: ['read'], defaultVerdict: 'ask' }),
+  mode: 'ask_for_approve',
+})
 ```
 
-- `read`: Read UTF-8 file contents, with optional 1-indexed `offset` and `limit` line slicing.
-- `write`: Create or overwrite UTF-8 files (automatically creating parent directories within the sandbox).
-- `edit`: Replace an exact, unique occurrence of `oldText` with `newText` (fails if `oldText` is missing or ambiguous, and preserves CRLF/LF line endings).
-- `bash`: Execute shell commands in the workspace directory with cooperative abort/process-group termination and stdout/stderr capture.
+---
 
-For compatibility, `createReadFileTool`, `createWriteFileTool`, `createEditFileTool`, `readFileTool`, and `writeFileTool` remain available. New code should bind a workspace explicitly.
+## Runtime Boundaries
 
-## Runtime boundaries
+- **Text-Only Messages**: Currently supports `text`, `thinking`, `tool_use`, and text `tool_result` blocks; multimodal payloads are explicitly rejected rather than silently dropped.
+- **Cooperative Cancellation**: `PathSandbox` and `AbortSignal` timeouts are cooperative application-layer guards, not OS-level container isolation.
+- **Local Single-Process Server**: The built-in Web server enforces local `Host` / `Origin` / `Sec-Fetch-Site` checks and prevents overlapping runs on the same session within one process.
 
-Messages currently support text, thinking, tool calls and text tool results; image, audio, files and structured tool results are not supported and are rejected instead of being silently dropped. Session store adapters must persist each `appendEvent` call before returning. The web server allows one active run per session in a single process and checks local request origins; this is not multi-user authentication or a cross-process lock. Compaction uses `LLMProvider.countInputTokens` when provided; otherwise its input-token threshold is approximate. A provider counter can be synchronous or asynchronous, must include the serialized system prompt, messages and tool schemas, and must label estimates as inexact. Callers must set the input budget after reserving output space. A failed compaction only falls back to the original input when an exact provider count confirms it fits. For the official `deepseek-flash` and `deepseek-v4-pro` routes, the default pressure threshold reserves output space and headroom from the model context window; explicit compaction options override it. Volcengine uses its Messages token-count API when the default endpoint is configured; its result is an estimate for the Chat Completions request. DeepSeek and Qwen currently use a local byte-based estimate, not their exact tokenizers. Requests to a remote token-count API include the system prompt, messages and tools.
+---
 
-## Local trace privacy and retention
+## License
 
-Session snapshots and trace events may contain full prompts, model responses, tool arguments, tool output, and secrets present in those values. They are stored locally without automatic redaction or expiration so that sessions can be resumed and traces inspected. Delete a session in the UI or API to remove its current SQLite records; deletion is not guaranteed to securely erase SQLite WAL files, backups, exported JSONL files, or data already sent to a model provider. The JSONL store retains its events until its session file is deleted, and independently configured EventBus traces and spilled tool output must be removed separately.
-
-New SQLite database, JSONL trace/session and spill files are created with owner-only permissions on POSIX systems; existing files keep their existing permissions, and platform or filesystem behavior can differ. Keep the storage directory and backups private. Do not put credentials in prompts or tool arguments unless you intend them to be stored and sent to the provider.
-
-## Session storage
-
-`SessionPersistence` covers session snapshots, event writes and trace listing. The built-in SQLite and JSONL implementations share the same contract. The web server defaults to SQLite; an embedding application can pass an implementation to `createHarnessServer(storage)`. A session handle only accepts writes for its bound session ID. Storage methods are currently synchronous, so a network-backed implementation needs a future asynchronous contract rather than blocking the event loop.
+MIT
