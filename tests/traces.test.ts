@@ -2,8 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
-import { SessionStore } from '../src/state/session.js'
-import { listTraces } from '../src/state/traces.js'
+import { SessionStore, listTraces } from '../src/state/session.js'
 
 it('reads traces and conversation from the same session log', () => {
   const dir = mkdtempSync(join(tmpdir(), 'openharness-traces-'))

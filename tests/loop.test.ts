@@ -8,17 +8,17 @@ import {
   RulePolicy,
   SessionStore,
   ToolRegistry,
-  readFileTool,
+  readTool,
   run,
-  writeFileTool,
+  writeTool,
 } from '../src/index.js'
 
 describe('OpenHarness thin loop', () => {
   it('executes allowed tools, blocks denied tools, and logs trace events', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'openharness-test-'))
     try {
-      const tools = new ToolRegistry().register(readFileTool).register(writeFileTool)
-      const policy = new RulePolicy({ allow: ['write_file'], deny: ['read_file'] })
+      const tools = new ToolRegistry().register(readTool).register(writeTool)
+      const policy = new RulePolicy({ allow: ['write'], deny: ['read'] })
       const events = new EventBus(join(dir, 'trace.jsonl'))
       const store = new SessionStore(join(dir, 'session.json'))
 
@@ -26,8 +26,8 @@ describe('OpenHarness thin loop', () => {
         {
           stopReason: 'tool_use',
           content: [
-            { type: 'tool_use', id: 'c1', name: 'write_file', input: { path: 'hello.txt', content: 'hi harness' } },
-            { type: 'tool_use', id: 'c2', name: 'read_file', input: { path: 'hello.txt' } },
+            { type: 'tool_use', id: 'c1', name: 'write', input: { path: 'hello.txt', content: 'hi harness' } },
+            { type: 'tool_use', id: 'c2', name: 'read', input: { path: 'hello.txt' } },
           ],
         },
         {
@@ -55,14 +55,14 @@ describe('OpenHarness thin loop', () => {
       expect(toolResultsMsg?.role).toBe('user')
       expect(toolResultsMsg?.content).toEqual([
         { type: 'tool_result', toolUseId: 'c1', content: 'Wrote 10 bytes to hello.txt' },
-        { type: 'tool_result', toolUseId: 'c2', content: 'denied by policy: read_file', isError: true },
+        { type: 'tool_result', toolUseId: 'c2', content: 'denied by policy: read', isError: true },
       ])
 
       const responseEvent = events.history.find(e => e.type === 'llm/response')
       expect(responseEvent?.type === 'llm/response' && responseEvent.input.messages).toHaveLength(1)
       expect(responseEvent?.type === 'llm/response' && responseEvent.output.content).toEqual(provider.calls[0] && [
-        { type: 'tool_use', id: 'c1', name: 'write_file', input: { path: 'hello.txt', content: 'hi harness' } },
-        { type: 'tool_use', id: 'c2', name: 'read_file', input: { path: 'hello.txt' } },
+        { type: 'tool_use', id: 'c1', name: 'write', input: { path: 'hello.txt', content: 'hi harness' } },
+        { type: 'tool_use', id: 'c2', name: 'read', input: { path: 'hello.txt' } },
       ])
       const toolEvent = events.history.find(e => e.type === 'tool/result')
       expect(toolEvent?.type === 'tool/result' && [toolEvent.callId, toolEvent.input, toolEvent.output]).toEqual(['c1', { path: 'hello.txt', content: 'hi harness' }, 'Wrote 10 bytes to hello.txt'])
@@ -89,12 +89,12 @@ describe('OpenHarness thin loop', () => {
   it('requires UI confirmation for ask verdicts and supports rejection', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'openharness-ask-'))
     try {
-      const tools = new ToolRegistry().register(writeFileTool)
+      const tools = new ToolRegistry().register(writeTool)
       const policy = new RulePolicy({ defaultVerdict: 'ask' })
       const provider = new ReplayProvider([
         {
           stopReason: 'tool_use',
-          content: [{ type: 'tool_use', id: 'c1', name: 'write_file', input: { path: 'blocked.txt', content: 'no' } }],
+          content: [{ type: 'tool_use', id: 'c1', name: 'write', input: { path: 'blocked.txt', content: 'no' } }],
         },
         {
           stopReason: 'end_turn',
@@ -114,7 +114,7 @@ describe('OpenHarness thin loop', () => {
       expect(result.reason).toBe('completed')
       const secondCallMsg = provider.calls[1]?.messages[2]
       expect(secondCallMsg?.content).toEqual([
-        { type: 'tool_result', toolUseId: 'c1', content: 'rejected by user: write_file', isError: true },
+        { type: 'tool_result', toolUseId: 'c1', content: 'rejected by user: write', isError: true },
       ])
     } finally {
       rmSync(dir, { recursive: true, force: true })

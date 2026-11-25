@@ -60,62 +60,47 @@ export class McpGatewayClient {
     this.fetchImpl = options.fetchImpl ?? fetch
   }
 
-  async listServers(signal?: AbortSignal): Promise<McpGatewayServerStatus[]> {
-    const res = await this.fetchImpl(`${this.baseUrl}/api/servers`, {
-      method: 'GET',
-      headers: { Accept: 'application/json', ...this.options.headers },
+  private async requestJson<T>(
+    action: string,
+    path: string,
+    method: 'GET' | 'POST' | 'PATCH' | 'DELETE' = 'GET',
+    body?: unknown,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    const res = await this.fetchImpl(`${this.baseUrl}${path}`, {
+      method,
+      headers: {
+        Accept: 'application/json',
+        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+        ...this.options.headers,
+      },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
       ...(signal ? { signal } : {}),
     })
     if (!res.ok) {
       const text = await res.text().catch(() => '')
-      throw new Error(`MCP gateway listServers failed (${res.status}): ${text || res.statusText}`)
+      throw new Error(`MCP gateway ${action} failed (${res.status}): ${text || res.statusText}`)
     }
-    const data = (await res.json()) as { servers?: McpGatewayServerStatus[] }
+    return (await res.json()) as T
+  }
+
+  async listServers(signal?: AbortSignal): Promise<McpGatewayServerStatus[]> {
+    const data = await this.requestJson<{ servers?: McpGatewayServerStatus[] }>('listServers', '/api/servers', 'GET', undefined, signal)
     return data.servers ?? []
   }
 
   async registerServer(entry: McpGatewayServerRegistration, signal?: AbortSignal): Promise<McpGatewayServerStatus[]> {
-    const res = await this.fetchImpl(`${this.baseUrl}/api/servers`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json', ...this.options.headers },
-      body: JSON.stringify(entry),
-      ...(signal ? { signal } : {}),
-    })
-    if (!res.ok) {
-      const text = await res.text().catch(() => '')
-      throw new Error(`MCP gateway registerServer failed (${res.status}): ${text || res.statusText}`)
-    }
-    const data = (await res.json()) as { servers?: McpGatewayServerStatus[] }
+    const data = await this.requestJson<{ servers?: McpGatewayServerStatus[] }>('registerServer', '/api/servers', 'POST', entry, signal)
     return data.servers ?? []
   }
 
   async connectServer(name: string, signal?: AbortSignal): Promise<McpGatewayServerStatus[]> {
-    const res = await this.fetchImpl(`${this.baseUrl}/api/servers/${encodeURIComponent(name)}/connect`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json', ...this.options.headers },
-      body: '{}',
-      ...(signal ? { signal } : {}),
-    })
-    if (!res.ok) {
-      const text = await res.text().catch(() => '')
-      throw new Error(`MCP gateway connectServer failed (${res.status}): ${text || res.statusText}`)
-    }
-    const data = (await res.json()) as { servers?: McpGatewayServerStatus[] }
+    const data = await this.requestJson<{ servers?: McpGatewayServerStatus[] }>('connectServer', `/api/servers/${encodeURIComponent(name)}/connect`, 'POST', {}, signal)
     return data.servers ?? []
   }
 
   async disconnectServer(name: string, signal?: AbortSignal): Promise<McpGatewayServerStatus[]> {
-    const res = await this.fetchImpl(`${this.baseUrl}/api/servers/${encodeURIComponent(name)}/disconnect`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json', ...this.options.headers },
-      body: '{}',
-      ...(signal ? { signal } : {}),
-    })
-    if (!res.ok) {
-      const text = await res.text().catch(() => '')
-      throw new Error(`MCP gateway disconnectServer failed (${res.status}): ${text || res.statusText}`)
-    }
-    const data = (await res.json()) as { servers?: McpGatewayServerStatus[] }
+    const data = await this.requestJson<{ servers?: McpGatewayServerStatus[] }>('disconnectServer', `/api/servers/${encodeURIComponent(name)}/disconnect`, 'POST', {}, signal)
     return data.servers ?? []
   }
 
@@ -124,46 +109,18 @@ export class McpGatewayClient {
     patch: { mode?: McpExposureMode; allowTools?: readonly string[]; denyTools?: readonly string[] },
     signal?: AbortSignal,
   ): Promise<McpGatewayServerStatus[]> {
-    const res = await this.fetchImpl(`${this.baseUrl}/api/servers/${encodeURIComponent(name)}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json', ...this.options.headers },
-      body: JSON.stringify(patch),
-      ...(signal ? { signal } : {}),
-    })
-    if (!res.ok) {
-      const text = await res.text().catch(() => '')
-      throw new Error(`MCP gateway updateServer failed (${res.status}): ${text || res.statusText}`)
-    }
-    const data = (await res.json()) as { servers?: McpGatewayServerStatus[] }
+    const data = await this.requestJson<{ servers?: McpGatewayServerStatus[] }>('updateServer', `/api/servers/${encodeURIComponent(name)}`, 'PATCH', patch, signal)
     return data.servers ?? []
   }
 
   async removeServer(name: string, signal?: AbortSignal): Promise<McpGatewayServerStatus[]> {
-    const res = await this.fetchImpl(`${this.baseUrl}/api/servers/${encodeURIComponent(name)}`, {
-      method: 'DELETE',
-      headers: { Accept: 'application/json', ...this.options.headers },
-      ...(signal ? { signal } : {}),
-    })
-    if (!res.ok) {
-      const text = await res.text().catch(() => '')
-      throw new Error(`MCP gateway removeServer failed (${res.status}): ${text || res.statusText}`)
-    }
-    const data = (await res.json()) as { servers?: McpGatewayServerStatus[] }
+    const data = await this.requestJson<{ servers?: McpGatewayServerStatus[] }>('removeServer', `/api/servers/${encodeURIComponent(name)}`, 'DELETE', undefined, signal)
     return data.servers ?? []
   }
 
   async listToolDescriptors(options: { all?: boolean; signal?: AbortSignal } = {}): Promise<McpGatewayToolDescriptor[]> {
     const query = options.all ? '?all=true' : ''
-    const res = await this.fetchImpl(`${this.baseUrl}/api/tools${query}`, {
-      method: 'GET',
-      headers: { Accept: 'application/json', ...this.options.headers },
-      ...(options.signal ? { signal: options.signal } : {}),
-    })
-    if (!res.ok) {
-      const text = await res.text().catch(() => '')
-      throw new Error(`MCP gateway listTools failed (${res.status}): ${text || res.statusText}`)
-    }
-    const data = (await res.json()) as { tools?: McpGatewayToolDescriptor[] }
+    const data = await this.requestJson<{ tools?: McpGatewayToolDescriptor[] }>('listTools', `/api/tools${query}`, 'GET', undefined, options.signal)
     return data.tools ?? []
   }
 

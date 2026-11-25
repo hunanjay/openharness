@@ -17,10 +17,9 @@ import { rewindMessagesToUserTurn, sanitizeSessionId, type SessionPersistence } 
 import { SqliteSessionPersistence } from '../state/sqlite-session.js'
 import { WorkspaceStore } from '../state/workspaces.js'
 import { ToolRegistry } from '../tools/base.js'
-import { createBashTool, createEditFileTool, createEditTool, createGlobTool, createGrepTool, createLocalWorkspace, createPiTools, createReadFileTool, createReadTool, createWriteFileTool, createWriteTool } from '../tools/fs.js'
+import { createPiTools } from '../tools/fs.js'
 import { McpGatewayClient, type McpExposureMode, type McpGatewayServerRegistration } from '../tools/mcp.js'
 
-const __dirname = dirname(fileURLToPath(import.meta.url))
 const defaultWorkspaceDir = join(process.cwd(), '.openharness', 'workspace')
 
 function loadDotEnv(filePath: string): void {
@@ -119,14 +118,14 @@ function buildProvider(payload: RunPayload): LLMProvider {
         {
           stopReason: 'tool_use',
           content: [
-            { type: 'thinking', thinking: 'I will write a verification file first using write_file (which triggers HITL ask if configured), then read it back.' },
-            { type: 'tool_use', id: 'call_1', name: 'write_file', input: { path: 'demo.txt', content: `Verified via OpenHarness at ${new Date().toISOString()}` } },
+            { type: 'thinking', thinking: 'I will write a verification file first using write (which triggers HITL ask if configured), then read it back.' },
+            { type: 'tool_use', id: 'call_1', name: 'write', input: { path: 'demo.txt', content: `Verified via OpenHarness at ${new Date().toISOString()}` } },
           ],
         },
         {
           stopReason: 'tool_use',
           content: [
-            { type: 'tool_use', id: 'call_2', name: 'read_file', input: { path: 'demo.txt' } },
+            { type: 'tool_use', id: 'call_2', name: 'read', input: { path: 'demo.txt' } },
           ],
         },
         {
@@ -250,9 +249,10 @@ function loadAsset(urlPath: string): { content: Buffer; contentType: string } | 
     if (existsSync(distIndex) && statSync(distIndex).isFile()) {
       return { content: readFileSync(distIndex), contentType: 'text/html; charset=utf-8' }
     }
-    const localPath = join(__dirname, 'index.html')
-    const fallback = existsSync(localPath) ? localPath : join(process.cwd(), 'src', 'web', 'index.html')
-    return { content: readFileSync(fallback), contentType: 'text/html; charset=utf-8' }
+    return {
+      content: Buffer.from('<!doctype html><title>OpenHarness</title><pre>Web UI not built. Run: npm run build:web</pre>', 'utf8'),
+      contentType: 'text/html; charset=utf-8',
+    }
   }
   return undefined
 }
@@ -656,9 +656,6 @@ export function createHarnessServer(sessionDb: SessionPersistence = getDefaultSe
         write: rawPolicy.write ?? rawPolicy.write_file,
         edit: rawPolicy.edit ?? rawPolicy.edit_file ?? rawPolicy.write ?? rawPolicy.write_file,
         bash: rawPolicy.bash,
-        read_file: rawPolicy.read_file ?? rawPolicy.read,
-        write_file: rawPolicy.write_file ?? rawPolicy.write,
-        edit_file: rawPolicy.edit_file ?? rawPolicy.edit ?? rawPolicy.write_file ?? rawPolicy.write,
       }
       for (const [tool, verdict] of Object.entries(resolvedPolicy)) {
         if (verdict === 'allow') allow.push(tool)
@@ -666,17 +663,10 @@ export function createHarnessServer(sessionDb: SessionPersistence = getDefaultSe
       }
 
       const activeRunWorkspaceDir = resolveActiveWorkspaceDir(payload.workspaceId)
-      const workspace = createLocalWorkspace(activeRunWorkspaceDir)
       const tools = new ToolRegistry()
-        .register(createReadTool(workspace))
-        .register(createWriteTool(workspace))
-        .register(createEditTool(workspace))
-        .register(createBashTool({ cwd: activeRunWorkspaceDir }))
-        .register(createGlobTool(activeRunWorkspaceDir))
-        .register(createGrepTool(activeRunWorkspaceDir))
-        .register(createReadFileTool(workspace))
-        .register(createWriteFileTool(workspace))
-        .register(createEditFileTool(workspace))
+      for (const tool of createPiTools(activeRunWorkspaceDir)) {
+        tools.register(tool)
+      }
 
       try {
         const mcpClient = new McpGatewayClient({ baseUrl: mcpGatewayUrl })

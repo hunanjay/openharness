@@ -74,8 +74,8 @@ describe('local web server', () => {
 
   it('accepts an injected JSONL persistence implementation', async () => {
     const isolated = mkdtempSync(join(tmpdir(), 'openharness-injected-'))
-    const traces = pathToFileURL(resolve('src/state/traces.ts')).href
-    const script = `import { createHarnessServer } from ${JSON.stringify(source)}; import { JsonlSessionPersistence } from ${JSON.stringify(traces)}; const s = createHarnessServer(new JsonlSessionPersistence('./logs')); s.listen(0, '127.0.0.1', () => console.log(s.address().port));`
+    const sessionMod = pathToFileURL(resolve('src/state/session.ts')).href
+    const script = `import { createHarnessServer } from ${JSON.stringify(source)}; import { JsonlSessionPersistence } from ${JSON.stringify(sessionMod)}; const s = createHarnessServer(new JsonlSessionPersistence('./logs')); s.listen(0, '127.0.0.1', () => console.log(s.address().port));`
     const server = spawn(process.execPath, ['--import', pathToFileURL(resolve('node_modules/tsx/dist/loader.mjs')).href, '--input-type=module', '-e', script], { cwd: isolated, stdio: ['ignore', 'pipe', 'pipe'] })
     try {
       const port = await new Promise<string>((resolvePort, reject) => {

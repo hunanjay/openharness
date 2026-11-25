@@ -412,18 +412,6 @@ export function createPiTools(cwdOrWorkspace: string | Workspace, bashCwd?: stri
   return base
 }
 
-export function createReadFileTool(workspace: Workspace): Tool {
-  return createReadTool(workspace, 'read_file')
-}
-
-export function createWriteFileTool(workspace: Workspace): Tool {
-  return createWriteTool(workspace, 'write_file')
-}
-
-export function createEditFileTool(workspace: Workspace): Tool {
-  return createEditTool(workspace, 'edit_file')
-}
-
 export const readTool: Tool = {
   ...createReadTool({ readFile: () => '', writeFile: () => {} }),
   run(args, ctx: ToolContext) { return createReadTool(createLocalWorkspace(ctx.cwd ?? process.cwd())).run(args, ctx) },
@@ -440,15 +428,3 @@ export const editTool: Tool = {
 }
 
 export const bashTool: Tool = createBashTool()
-
-/** @deprecated Bind a workspace with createReadTool or createReadFileTool. */
-export const readFileTool: Tool = {
-  ...createReadFileTool({ readFile: () => '', writeFile: () => {} }),
-  run(args, ctx: ToolContext) { return createReadFileTool(createLocalWorkspace(ctx.cwd ?? process.cwd())).run(args, ctx) },
-}
-
-/** @deprecated Bind a workspace with createWriteTool or createWriteFileTool. */
-export const writeFileTool: Tool = {
-  ...createWriteFileTool({ readFile: () => '', writeFile: () => {} }),
-  run(args, ctx: ToolContext) { return createWriteFileTool(createLocalWorkspace(ctx.cwd ?? process.cwd())).run(args, ctx) },
-}

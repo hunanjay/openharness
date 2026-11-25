@@ -124,32 +124,31 @@ export class OpenAICompatibleProvider implements LLMProvider {
     }
   }
 
-  async complete(
+  private async postChat(
     system: string,
     messages: readonly Message[],
     tools: readonly ToolSchema[],
+    stream: boolean,
     signal?: AbortSignal,
-  ): Promise<Response> {
+  ): Promise<globalThis.Response> {
     assertSupportedMessages(messages)
     const body: Record<string, unknown> = {
       model: this.config.model,
+      ...(stream ? { stream: true, stream_options: { include_usage: true } } : {}),
       messages: toOpenAIMessages(system, messages),
       ...(this.config.vendor === 'deepseek' && this.config.thinking !== undefined
         ? { thinking: { type: this.config.thinking ? 'enabled' : 'disabled' } }
         : {}),
       ...(this.config.maxTokens !== undefined ? { max_tokens: this.config.maxTokens } : {}),
       ...(this.config.temperature !== undefined ? { temperature: this.config.temperature } : {}),
-    }
-
-    if (tools.length > 0) {
-      body['tools'] = tools.map(t => ({
-        type: 'function',
-        function: {
-          name: t.name,
-          description: t.description,
-          parameters: t.inputSchema,
-        },
-      }))
+      ...(tools.length > 0
+        ? {
+            tools: tools.map(t => ({
+              type: 'function',
+              function: { name: t.name, description: t.description, parameters: t.inputSchema },
+            })),
+          }
+        : {}),
     }
 
     const res = await this.fetchImpl(`${this.baseUrl}/chat/completions`, {
@@ -162,12 +161,20 @@ export class OpenAICompatibleProvider implements LLMProvider {
       body: JSON.stringify(body),
       ...(signal ? { signal } : {}),
     })
-
     if (!res.ok) {
       const text = await res.text().catch(() => '')
       throw new Error(`${this.name} API error (${res.status}): ${text || res.statusText}`)
     }
+    return res
+  }
 
+  async complete(
+    system: string,
+    messages: readonly Message[],
+    tools: readonly ToolSchema[],
+    signal?: AbortSignal,
+  ): Promise<Response> {
+    const res = await this.postChat(system, messages, tools, false, signal)
     const data = (await res.json()) as OpenAIChatResponse
     const choice = data.choices?.[0]
     if (!choice?.message) {
@@ -220,45 +227,8 @@ export class OpenAICompatibleProvider implements LLMProvider {
     tools: readonly ToolSchema[],
     signal?: AbortSignal,
   ): AsyncIterable<StreamDelta> {
-    assertSupportedMessages(messages)
-    const body: Record<string, unknown> = {
-      model: this.config.model,
-      stream: true,
-      stream_options: { include_usage: true },
-      messages: toOpenAIMessages(system, messages),
-      ...(this.config.vendor === 'deepseek' && this.config.thinking !== undefined
-        ? { thinking: { type: this.config.thinking ? 'enabled' : 'disabled' } }
-        : {}),
-      ...(this.config.maxTokens !== undefined ? { max_tokens: this.config.maxTokens } : {}),
-      ...(this.config.temperature !== undefined ? { temperature: this.config.temperature } : {}),
-    }
-
-    if (tools.length > 0) {
-      body['tools'] = tools.map(t => ({
-        type: 'function',
-        function: {
-          name: t.name,
-          description: t.description,
-          parameters: t.inputSchema,
-        },
-      }))
-    }
-
-    const res = await this.fetchImpl(`${this.baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${this.config.apiKey}`,
-        ...this.config.headers,
-      },
-      body: JSON.stringify(body),
-      ...(signal ? { signal } : {}),
-    })
-
-    if (!res.ok || !res.body) {
-      const text = await res.text().catch(() => '')
-      throw new Error(`${this.name} API error (${res.status}): ${text || res.statusText}`)
-    }
+    const res = await this.postChat(system, messages, tools, true, signal)
+    if (!res.body) throw new Error(`${this.name} API error: missing response stream body`)
 
     let thinkingText = ''
     let answerText = ''

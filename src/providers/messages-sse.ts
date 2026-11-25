@@ -1,6 +1,90 @@
-import type { ContentBlock, Response } from '../core/messages.js'
-import type { StreamDelta } from './base.js'
+import { assertSupportedMessages, type ContentBlock, type Message, type Response } from '../core/messages.js'
+import type { StreamDelta, ToolSchema } from './base.js'
 import { parseSseStream } from '../utils/sse.js'
+
+export interface MessagesApiRawResponse {
+  content?: Array<
+    | { type: 'text'; text: string }
+    | { type: 'thinking'; thinking: string; signature?: string }
+    | { type: 'tool_use'; id: string; name: string; input: Record<string, unknown> }
+  >
+  stop_reason?: string
+  usage?: {
+    input_tokens?: number
+    output_tokens?: number
+  }
+}
+
+export function buildMessagesRequestBody(
+  model: string,
+  maxTokens: number,
+  system: string,
+  messages: readonly Message[],
+  tools: readonly ToolSchema[],
+  extra: Record<string, unknown> = {},
+): Record<string, unknown> {
+  assertSupportedMessages(messages)
+  const body: Record<string, unknown> = {
+    model,
+    max_tokens: maxTokens,
+    ...(system.trim() ? { system } : {}),
+    ...extra,
+    messages: messages.map(m => ({
+      role: m.role,
+      content: m.content.map(block =>
+        block.type === 'tool_result'
+          ? {
+              type: 'tool_result',
+              tool_use_id: block.toolUseId,
+              content: block.content,
+              ...(block.isError ? { is_error: true } : {}),
+            }
+          : block,
+      ),
+    })),
+  }
+  if (tools.length > 0) {
+    body['tools'] = tools.map(t => ({
+      name: t.name,
+      description: t.description,
+      input_schema: t.inputSchema,
+    }))
+  }
+  return body
+}
+
+export function parseMessagesResponse(data: MessagesApiRawResponse): Response {
+  const content: ContentBlock[] = (data.content ?? []).map(block => {
+    if (block.type === 'text') return { type: 'text', text: block.text }
+    if (block.type === 'thinking') {
+      return {
+        type: 'thinking',
+        thinking: block.thinking,
+        ...(block.signature !== undefined ? { signature: block.signature } : {}),
+      }
+    }
+    return { type: 'tool_use', id: block.id, name: block.name, input: block.input }
+  })
+  assertSupportedMessages([{ role: 'assistant', content }])
+  const stopReason: Response['stopReason'] =
+    data.stop_reason === 'max_tokens'
+      ? 'max_tokens'
+      : data.stop_reason === 'tool_use' || content.some(b => b.type === 'tool_use')
+        ? 'tool_use'
+        : 'end_turn'
+  return {
+    content,
+    stopReason,
+    ...(data.usage
+      ? {
+          usage: {
+            inputTokens: data.usage.input_tokens ?? 0,
+            outputTokens: data.usage.output_tokens ?? 0,
+          },
+        }
+      : {}),
+  }
+}
 
 interface MessagesSseEvent {
   type?: string
