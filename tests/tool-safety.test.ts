@@ -226,3 +226,77 @@ it('supports read-only parallel glob and grep tools and argument-level RulePolic
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+it('bridges isolated subagents from oh-agents gateway into ToolRegistry with parallel fan-out flags', async () => {
+  const { AgentGatewayClient } = await import('../src/tools/agents.js')
+  const capturedBodies: Array<Record<string, unknown>> = []
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = String(input)
+    if (url.endsWith('/api/tools')) {
+      return new Response(
+        JSON.stringify({
+          tools: [
+            {
+              name: 'agent__researcher',
+              agent: 'researcher',
+              mode: 'eager',
+              policy: 'allow',
+              parallel: true,
+              description: '[Subagent: researcher] Read-only codebase explorer',
+              inputSchema: {
+                type: 'object',
+                properties: {
+                  task: { type: 'string' },
+                  context: { type: 'string' },
+                  files: { type: 'array', items: { type: 'string' } },
+                },
+                required: ['task'],
+                additionalProperties: false,
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )
+    }
+    if (url.endsWith('/api/tools/call')) {
+      const parsed = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      capturedBodies.push(parsed)
+      const args = parsed['arguments'] as { task: string; context?: string }
+      return new Response(
+        JSON.stringify({
+          content: `[researcher] task="${args.task}" ctx="${args.context ?? ''}"`,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )
+    }
+    return new Response('Not Found', { status: 404 })
+  }
+
+  const client = new AgentGatewayClient({
+    baseUrl: 'http://127.0.0.1:4091',
+    fetchImpl: mockFetch,
+    defaultCwd: '/workspace/proj',
+    routeProvider: { provider: 'deepseek-native', model: 'deepseek-flash' },
+  })
+  const registry = new ToolRegistry()
+  for (const tool of await client.listTools()) {
+    registry.register(tool)
+  }
+
+  expect(registry.isParallel('agent__researcher')).toBe(true)
+  const ctx = { signal: new AbortController().signal }
+  const res = await registry.run(
+    'agent__researcher',
+    { task: 'Inspect loop.ts', context: 'Check parallel batching', files: ['src/core/loop.ts'] },
+    ctx,
+  )
+  expect(res).toEqual({
+    content: '[researcher] task="Inspect loop.ts" ctx="Check parallel batching"',
+  })
+  expect(capturedBodies[0]).toMatchObject({
+    name: 'agent__researcher',
+    cwd: '/workspace/proj',
+    routeProvider: { provider: 'deepseek-native', model: 'deepseek-flash' },
+  })
+})

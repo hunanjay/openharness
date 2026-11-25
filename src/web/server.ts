@@ -19,6 +19,7 @@ import { WorkspaceStore } from '../state/workspaces.js'
 import { ToolRegistry } from '../tools/base.js'
 import { createPiTools } from '../tools/fs.js'
 import { McpGatewayClient, type McpExposureMode, type McpGatewayServerRegistration } from '../tools/mcp.js'
+import { AgentGatewayClient, type AgentGatewayRegistration } from '../tools/agents.js'
 
 const defaultWorkspaceDir = join(process.cwd(), '.openharness', 'workspace')
 
@@ -46,6 +47,7 @@ loadDotEnv(join(process.cwd(), '.env'))
 const credentialStore = new CredentialStore(join(process.cwd(), '.openharness', 'credentials.json'))
 const sessionsDir = join(process.cwd(), '.openharness', 'sessions')
 let mcpGatewayUrl = (process.env['MCP_GATEWAY_URL'] ?? 'http://127.0.0.1:4090').replace(/\/+$/, '')
+let agentGatewayUrl = (process.env['AGENT_GATEWAY_URL'] ?? 'http://127.0.0.1:4091').replace(/\/+$/, '')
 let defaultSessionDb: SqliteSessionPersistence | undefined
 function getDefaultSessionDb(): SqliteSessionPersistence {
   if (!defaultSessionDb) {
@@ -546,6 +548,143 @@ export function createHarnessServer(sessionDb: SessionPersistence = getDefaultSe
       }
     }
 
+    if (url.pathname.startsWith('/api/agents')) {
+      const client = new AgentGatewayClient({ baseUrl: agentGatewayUrl })
+      const activeWsId = url.searchParams.get('workspaceId') ?? undefined
+      const workspaceDir = resolveActiveWorkspaceDir(activeWsId)
+
+      try {
+        if (req.method === 'GET' && url.pathname === '/api/agents/status') {
+          try {
+            const cpRes = await fetch(`${agentGatewayUrl}/api/control-plane`)
+            if (!cpRes.ok) throw new Error(`Agent gateway returned ${cpRes.status}`)
+            const cp = (await cpRes.json()) as {
+              startedAt?: number
+              agents?: unknown[]
+              activeTools?: unknown[]
+              catalogTools?: unknown[]
+              logs?: unknown[]
+              policies?: Record<string, string>
+            }
+            res.writeHead(200, { 'Content-Type': 'application/json' })
+            res.end(
+              JSON.stringify({
+                gatewayUrl: agentGatewayUrl,
+                online: true,
+                workspaceDir,
+                startedAt: cp.startedAt ?? Date.now(),
+                agents: cp.agents ?? [],
+                activeTools: cp.activeTools ?? [],
+                catalogTools: cp.catalogTools ?? [],
+                logs: cp.logs ?? [],
+                policies: cp.policies ?? {},
+              }),
+            )
+          } catch (err) {
+            res.writeHead(200, { 'Content-Type': 'application/json' })
+            res.end(
+              JSON.stringify({
+                gatewayUrl: agentGatewayUrl,
+                online: false,
+                workspaceDir,
+                error: err instanceof Error ? err.message : String(err),
+                agents: [],
+                activeTools: [],
+                catalogTools: [],
+                logs: [],
+                policies: {},
+              }),
+            )
+          }
+          return
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/agents/config') {
+          const body = await readJsonBody<{ gatewayUrl?: string }>(req)
+          if (body.gatewayUrl?.trim()) {
+            agentGatewayUrl = body.gatewayUrl.trim().replace(/\/+$/, '')
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ gatewayUrl: agentGatewayUrl }))
+          return
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/agents/policies') {
+          const body = await readJsonBody<{ tool: string; policy: string }>(req)
+          const r = await fetch(`${agentGatewayUrl}/api/policies`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          })
+          const data = await r.json()
+          res.writeHead(r.status, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify(data))
+          return
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/agents/registry') {
+          const body = await readJsonBody<AgentGatewayRegistration>(req)
+          const agents = await client.registerAgent(body)
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ agents }))
+          return
+        }
+
+        if (url.pathname.startsWith('/api/agents/registry/')) {
+          const rest = url.pathname.slice('/api/agents/registry/'.length).split('/')
+          const name = decodeURIComponent(rest[0] ?? '')
+          const action = rest[1]
+
+          if (req.method === 'POST' && action === 'enable') {
+            const agents = await client.enableAgent(name)
+            res.writeHead(200, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ agents }))
+            return
+          }
+          if (req.method === 'POST' && action === 'disable') {
+            const agents = await client.disableAgent(name)
+            res.writeHead(200, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ agents }))
+            return
+          }
+          if (req.method === 'PATCH' && !action) {
+            const patch = await readJsonBody<Partial<AgentGatewayRegistration>>(req)
+            const agents = await client.updateAgent(name, patch)
+            res.writeHead(200, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ agents }))
+            return
+          }
+          if (req.method === 'DELETE' && !action) {
+            const agents = await client.removeAgent(name)
+            res.writeHead(200, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ agents }))
+            return
+          }
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/agents/delegate') {
+          const body = await readJsonBody<{
+            name: string
+            arguments?: Record<string, unknown>
+            provider?: string
+            model?: string
+          }>(req)
+          const startedAt = performance.now()
+          const result = await client.callTool(body.name, body.arguments ?? {}, {
+            cwd: workspaceDir,
+            ...(body.provider ? { routeProvider: { provider: body.provider, ...(body.model ? { model: body.model } : {}) } } : {}),
+          })
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ...result, durationMs: Math.round(performance.now() - startedAt) }))
+          return
+        }
+      } catch (err) {
+        res.writeHead(502, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }))
+        return
+      }
+    }
+
     if (req.method === 'GET' && url.pathname === '/api/traces') {
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ traces: sessionDb.listTraces() }))
@@ -681,6 +820,30 @@ export function createHarnessServer(sessionDb: SessionPersistence = getDefaultSe
       } catch {
         // Proceed with built-in tools if oh-mcp gateway is offline.
       }
+
+      try {
+        const agentClient = new AgentGatewayClient({
+          baseUrl: agentGatewayUrl,
+          defaultCwd: activeRunWorkspaceDir,
+          routeProvider: {
+            provider: payload.provider,
+            ...(payload.model ? { model: payload.model } : {}),
+            ...(payload.apiKey ? { apiKey: payload.apiKey } : {}),
+            ...(payload.baseUrl ? { baseUrl: payload.baseUrl } : {}),
+            ...(payload.thinking !== undefined ? { thinking: payload.thinking } : {}),
+          },
+        })
+        const agentDescriptors = await agentClient.listToolDescriptors({ signal: controller.signal })
+        for (const desc of agentDescriptors) {
+          tools.register(agentClient.createTool(desc))
+          if (rawPolicy[desc.name] === undefined) {
+            if (desc.policy === 'allow') allow.push(desc.name)
+            else if (desc.policy === 'deny') deny.push(desc.name)
+          }
+        }
+      } catch {
+        // Proceed without subagents if oh-agents gateway is offline.
+      }
       const policy = new RulePolicy({ allow, deny, defaultVerdict: 'ask' })
 
         const provider = buildProvider(payload)
@@ -743,6 +906,11 @@ export function createHarnessServer(sessionDb: SessionPersistence = getDefaultSe
       return
     }
 
+    if (url.pathname.startsWith('/api/')) {
+      res.writeHead(404, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ error: `API route not found: ${req.method} ${url.pathname}` }))
+      return
+    }
     res.writeHead(404, { 'Content-Type': 'text/plain' })
     res.end('Not Found')
     } catch (err) {

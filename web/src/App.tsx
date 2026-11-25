@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
   ArrowUp,
+  Bot,
   Brain,
   Paperclip,
   Check,
@@ -8,6 +9,7 @@ import {
   Cpu,
   Download,
   FolderOpen,
+  GitFork,
   ChevronLeft,
   ChevronRight,
   RefreshCw,
@@ -21,6 +23,7 @@ import {
   Network,
   PanelLeft,
   Pencil,
+  Play,
   Plug,
   Plus,
   RotateCcw,
@@ -42,6 +45,7 @@ import { Textarea } from '@/components/ui/textarea'
 import { TraceDetail } from '@/components/TraceDetail'
 import { MarkdownMessage } from '@/components/MarkdownMessage'
 import { McpGatewayView, type ControlPlaneTab } from '@/components/McpGatewayView'
+import { AgentGatewayView, type AgentControlTab } from '@/components/AgentGatewayView'
 import { cn } from '@/lib/utils'
 
 type ProviderId = 'replay' | 'deepseek-native' | 'deepseek' | 'openai' | 'anthropic' | 'volcengine' | 'qwen'
@@ -127,7 +131,7 @@ function loadSettings(): StoredSettings {
   }
 }
 
-type Page = 'chat' | 'mcp' | 'sessions' | 'trace' | 'metrics'
+type Page = 'chat' | 'agents' | 'mcp' | 'sessions' | 'trace' | 'metrics'
 
 interface ParsedRoute {
   page: Page
@@ -137,7 +141,7 @@ interface ParsedRoute {
 
 function parseRoute(pathname: string): ParsedRoute {
   const parts = pathname.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean)
-  if (parts[0] === 'sessions' || parts[0] === 'metrics' || parts[0] === 'mcp') {
+  if (parts[0] === 'sessions' || parts[0] === 'metrics' || parts[0] === 'mcp' || parts[0] === 'agents') {
     return { page: parts[0], sessionId: null, modal: null }
   }
   if (parts[0] === 'trace' || parts[0] === 'traces') {
@@ -158,7 +162,7 @@ function parseRoute(pathname: string): ParsedRoute {
 function buildRoutePath(page: Page, sessionId: string | null, modal: 'user' | 'settings' | null): string {
   if (modal === 'settings') return '/settings'
   if (modal === 'user') return '/user'
-  if (page === 'sessions' || page === 'metrics' || page === 'mcp') return `/${page}`
+  if (page === 'sessions' || page === 'metrics' || page === 'mcp' || page === 'agents') return `/${page}`
   if (page === 'trace') return '/trace'
   return sessionId ? `/chat/${encodeURIComponent(sessionId)}` : '/'
 }
@@ -212,6 +216,8 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(true)
   const [mcpTab, setMcpTab] = useState<ControlPlaneTab>('overview')
   const [addServerNonce, setAddServerNonce] = useState(0)
+  const [agentTab, setAgentTab] = useState<AgentControlTab>('overview')
+  const [addAgentNonce, setAddAgentNonce] = useState(0)
 
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const bottomRef = useRef<HTMLDivElement>(null)
@@ -666,7 +672,8 @@ export default function App() {
           </button>
 
           {[
-            { id: 'chat' as const, label: 'Chat', icon: MessageSquare },
+            { id: 'chat' as const, label: 'Chat (Route Agent)', icon: MessageSquare },
+            { id: 'agents' as const, label: 'Subagents Gateway', icon: Bot },
             { id: 'mcp' as const, label: 'MCP Gateway', icon: Layers },
             { id: 'trace' as const, label: 'Traces', icon: Activity },
             { id: 'metrics' as const, label: 'Metrics', icon: BarChart3 },
@@ -736,9 +743,11 @@ export default function App() {
               <span>
                 {activePage === 'chat'
                   ? 'OpenHarness'
-                  : activePage === 'mcp'
-                    ? 'MCP Gateway'
-                    : activePage === 'trace' ? 'Traces' : 'Metrics'}
+                  : activePage === 'agents'
+                    ? 'Subagents Gateway'
+                    : activePage === 'mcp'
+                      ? 'MCP Gateway'
+                      : activePage === 'trace' ? 'Traces' : 'Metrics'}
               </span>
             </div>
             <button
@@ -858,6 +867,50 @@ export default function App() {
             </>
           )}
 
+          {activePage === 'agents' && (
+            <div className="flex flex-1 flex-col gap-4 overflow-y-auto">
+              <Button
+                variant="outline"
+                className="w-full justify-start bg-background text-xs"
+                onClick={() => {
+                  setAgentTab('subagents')
+                  setAddAgentNonce(n => n + 1)
+                }}
+              >
+                <Plus className="h-3.5 w-3.5" />
+                New Subagent
+              </Button>
+
+              <div className="space-y-1">
+                <div className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                  Agent Fleet
+                </div>
+                {[
+                  { id: 'overview' as const, label: 'Overview & Topology', icon: Activity },
+                  { id: 'subagents' as const, label: 'Subagents', icon: Bot },
+                  { id: 'handoff' as const, label: 'Context Handoff Test', icon: Play },
+                  { id: 'logs' as const, label: 'Delegation Logs', icon: Terminal },
+                ].map(item => {
+                  const Icon = item.icon
+                  return (
+                    <Button
+                      key={item.id}
+                      variant="ghost"
+                      className={cn(
+                        'w-full justify-start text-xs font-normal',
+                        agentTab === item.id && 'bg-secondary font-medium text-foreground',
+                      )}
+                      onClick={() => setAgentTab(item.id)}
+                    >
+                      <Icon className="h-3.5 w-3.5" />
+                      {item.label}
+                    </Button>
+                  )
+                })}
+              </div>
+            </div>
+          )}
+
           {activePage === 'mcp' && (
             <div className="flex flex-1 flex-col gap-4 overflow-y-auto">
               <Button
@@ -972,7 +1025,14 @@ export default function App() {
             </Badge>
           </div>
           <span className="text-xs text-muted-foreground">
-            OpenHarness <span className="mx-1.5">/</span> {activePage === 'trace' ? 'Traces' : activePage === 'mcp' ? 'MCP Gateway' : activePage.charAt(0).toUpperCase() + activePage.slice(1)}
+            OpenHarness <span className="mx-1.5">/</span>{' '}
+            {activePage === 'trace'
+              ? 'Traces'
+              : activePage === 'agents'
+                ? 'Subagents Gateway'
+                : activePage === 'mcp'
+                  ? 'MCP Gateway'
+                  : activePage.charAt(0).toUpperCase() + activePage.slice(1)}
           </span>
         </header>
 
@@ -1288,6 +1348,19 @@ export default function App() {
             </div>
           </div>
           </div>
+        ) : activePage === 'agents' ? (
+          <AgentGatewayView
+            activeTab={agentTab}
+            onTabChange={setAgentTab}
+            addAgentNonce={addAgentNonce}
+            activeWorkspaceId={activeWorkspaceId}
+            routeProvider={provider}
+            routeModel={model || DEFAULT_MODELS[provider]}
+            toolPolicies={mcpToolPolicies}
+            onChangeToolPolicy={(toolName, verdict) => {
+              setMcpToolPolicies(prev => ({ ...prev, [toolName]: verdict }))
+            }}
+          />
         ) : activePage === 'mcp' ? (
           <McpGatewayView
             activeTab={mcpTab}
