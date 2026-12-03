@@ -300,3 +300,41 @@ it('bridges isolated subagents from oh-agents gateway into ToolRegistry with par
     routeProvider: { provider: 'deepseek-native', model: 'deepseek-flash' },
   })
 })
+
+it('ToolRegistry honors per-tool timeoutMs override and AgentGatewayClient configures extended subagent timeouts', async () => {
+  const registry = new ToolRegistry({ timeoutMs: 30 })
+  registry.register({
+    name: 'slow_override',
+    description: 'Slow tool with custom timeout',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    timeoutMs: 300,
+    run: async () => {
+      await new Promise(resolve => setTimeout(resolve, 70))
+      return { content: 'finished' }
+    },
+  })
+
+  const res = await registry.run('slow_override', {}, { signal: new AbortController().signal })
+  expect(res).toEqual({ content: 'finished' })
+
+  const { AgentGatewayClient } = await import('../src/tools/agents.js')
+  const client = new AgentGatewayClient({ baseUrl: 'http://127.0.0.1:4091', timeoutMs: 180_000 })
+  const agentTool = client.createTool({
+    name: 'agent__coder',
+    description: 'Coder',
+    inputSchema: { type: 'object', properties: { task: { type: 'string' } }, required: ['task'] },
+  })
+  const delegateTool = client.createTool({
+    name: 'agent_delegate',
+    description: 'Delegate',
+    inputSchema: { type: 'object', properties: { name: { type: 'string' }, task: { type: 'string' } } },
+  })
+  const listTool = client.createTool({
+    name: 'agent_list',
+    description: 'List',
+    inputSchema: { type: 'object', properties: {} },
+  })
+  expect(agentTool.timeoutMs).toBe(180_000)
+  expect(delegateTool.timeoutMs).toBe(180_000)
+  expect(listTool.timeoutMs).toBeUndefined()
+})

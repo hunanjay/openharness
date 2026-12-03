@@ -20,6 +20,8 @@ export interface Tool {
   readonly inputSchema: Record<string, unknown>
   /** Read-only / side-effect-free tools can set `parallel: true` to run concurrently in a batch. */
   readonly parallel?: boolean
+  /** Optional per-tool timeout override in milliseconds (falls back to ToolRegistry default). */
+  readonly timeoutMs?: number
   run(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> | ToolResult
 }
 
@@ -37,6 +39,7 @@ export class ToolRegistry {
   private readonly ajv = new Ajv({ strict: true, allErrors: true })
   private readonly timeoutMs: number
   private readonly maxOutputChars: number
+  private spillCounter = 0
 
   constructor(options: ToolRegistryOptions = {}) {
     this.timeoutMs = options.timeoutMs ?? 30_000
@@ -77,10 +80,14 @@ export class ToolRegistry {
     const onParentAbort = () => controller.abort(ctx.signal.reason)
     ctx.signal.addEventListener('abort', onParentAbort, { once: true })
     let timedOut = false
+    const effectiveTimeoutMs =
+      tool.timeoutMs !== undefined && Number.isFinite(tool.timeoutMs) && tool.timeoutMs > 0
+        ? tool.timeoutMs
+        : this.timeoutMs
     const timer = setTimeout(() => {
       timedOut = true
-      controller.abort(new Error(`Tool "${name}" timed out after ${this.timeoutMs}ms`))
-    }, this.timeoutMs)
+      controller.abort(new Error(`Tool "${name}" timed out after ${effectiveTimeoutMs}ms`))
+    }, effectiveTimeoutMs)
 
     try {
       const scopedCtx: ToolContext = { ...ctx, signal: controller.signal }
@@ -106,7 +113,7 @@ export class ToolRegistry {
 
     if (spillDir) {
       mkdirSync(spillDir, { recursive: true })
-      const file = join(spillDir, `${name}-${Date.now()}.txt`)
+      const file = join(spillDir, `${name}-${Date.now()}-${++this.spillCounter}.txt`)
       writeFileSync(file, result.content, { encoding: 'utf8', mode: 0o600 })
       spillNote = `\n[Full output (${result.content.length} chars) saved to: ${file}]`
     }

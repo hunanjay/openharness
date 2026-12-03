@@ -65,6 +65,8 @@ export interface AgentGatewayClientOptions {
   readonly fetchImpl?: typeof fetch
   readonly defaultCwd?: string
   readonly routeProvider?: RouteProviderContext
+  /** Timeout in ms for subagent execution tools (`agent__*` and `agent_delegate`). Defaults to 300_000 (5 min). */
+  readonly timeoutMs?: number
 }
 
 /**
@@ -210,11 +212,14 @@ export class AgentGatewayClient {
 
   createTool(descriptor: AgentGatewayToolDescriptor): Tool {
     const isParallel = Boolean(descriptor.parallel) || descriptor.name === 'agent_list' || descriptor.name === 'agent_describe'
+    const isSubagentExecution = descriptor.name.startsWith('agent__') || descriptor.name === 'agent_delegate'
+    const timeoutMs = isSubagentExecution ? (this.options.timeoutMs ?? 300_000) : undefined
     return {
       name: descriptor.name,
       description: descriptor.description,
       inputSchema: descriptor.inputSchema,
       ...(isParallel ? { parallel: true } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       run: (args: Record<string, unknown>, ctx: ToolContext) =>
         this.callTool(descriptor.name, args, {
           ...(ctx.cwd ? { cwd: ctx.cwd } : {}),
